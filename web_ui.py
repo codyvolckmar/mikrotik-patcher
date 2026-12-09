@@ -11,9 +11,11 @@ never written to state/config or exposed by the API.
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import fcntl
 import hmac
+import io
 import json
 import os
 import secrets
@@ -54,6 +56,7 @@ CPE_FIELDS = (
     "security_note", "notes", "target_version",
     "fw_present", "fw_current", "fw_upgrade", "fw_status",
     "serial", "previous_ip", "ip_changed", "previous_status",
+    "retry_verify", "checked_at",
 )
 
 
@@ -193,21 +196,42 @@ def run_audit(subnet: str, user: str, password: str) -> None:
 
         entries: List[Dict[str, Any]] = []
         ts = datetime.datetime.now().isoformat(timespec="seconds")
-        set_job(done=0, total=len(hosts), message="Reading device versions...")
-        for i, host in enumerate(hosts, 1):
-            if STOP.is_set():
-                log("Audit stopped by operator")
-                break
-            entry = core.plan_one(host, CREDS, CFG, ts)
-            entries.append(entry)
-            label = entry.get("identity") or host["ip"]
-            moved = (f" (was {entry['previous_ip']})"
-                     if entry.get("ip_changed") else "")
-            log(f"{label} ({host['ip']}{moved}): "
-                f"{entry.get('version_num') or '?'} [{entry.get('status')}]")
-            set_job(done=i, total=len(hosts),
-                    message=f"Reading versions {i}/{len(hosts)}...")
+        workers = min(max_parallel(), max(1, len(hosts)))
+        set_job(done=0, total=len(hosts),
+                message=f"Reading versions with {workers} workers...")
 
+        def read_one(host: Dict[str, Any]):
+            if STOP.is_set():
+                return None
+            return core.plan_one(host, CREDS, CFG, ts)
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(read_one, host): host for host in hosts}
+            for future in as_completed(futures):
+                host = futures[future]
+                try:
+                    entry = future.result()
+                except Exception as exc:
+                    entry = {"ip": host["ip"],
+                             "ports": host.get("ports") or [],
+                             "status": "skipped",
+                             "notes": f"query failed: {exc}"}
+                if entry is None:
+                    continue
+                entries.append(entry)
+                done += 1
+                label = entry.get("identity") or host["ip"]
+                moved = (f" (was {entry['previous_ip']})"
+                         if entry.get("ip_changed") else "")
+                log(f"{label} ({host['ip']}{moved}): "
+                    f"{entry.get('version_num') or '?'} [{entry.get('status')}]")
+                set_job(done=done, total=len(hosts),
+                        message=f"Reading versions {done}/{len(hosts)}...")
+        if STOP.is_set():
+            log("Audit stopped by operator - previous plan kept")
+            return
+        entries.sort(key=lambda e: core._ip_key(e.get("ip", "")))
         entries = core.merge_plan_entries(previous, entries)
         with LOCK:
             CPES.clear()
@@ -237,6 +261,54 @@ def patch_device(entry: Dict[str, Any]) -> None:
             log(f"{label}: cannot connect")
             return
         track_conn(conn, True)
+        if STOP.is_set():
+            entry["status"] = "pending"
+            entry["notes"] = "stopped by operator before update check"
+            log(f"{label}: stopped")
+            return
+        if entry.get("retry_verify"):
+            try:
+                info = core.fetch_device_info(conn)
+            except Exception as exc:
+                if STOP.is_set():
+                    entry["status"] = "pending"
+                    entry["notes"] = f"stopped by operator: {exc}"
+                    log(f"{label}: stopped")
+                else:
+                    entry["status"] = "failed"
+                    entry["notes"] = f"identity check failed: {exc}"
+                    log(f"{label}: identity check failed: {exc}")
+                return
+            old_serial = (entry.get("serial") or "").strip().lower()
+            new_serial = (info.get("serial") or "").strip().lower()
+            old_macs = {str(m).lower() for m in (entry.get("macs") or []) if m}
+            new_macs = {str(m).lower() for m in (info.get("macs") or []) if m}
+            old_name = (entry.get("identity") or "").strip().lower()
+            new_name = (info.get("identity") or "").strip().lower()
+            if old_serial and new_serial:
+                match = old_serial == new_serial
+            elif old_macs and new_macs:
+                match = bool(old_macs & new_macs)
+            else:
+                match = bool(old_name and old_name == new_name)
+            if not match:
+                entry["status"] = "failed"
+                entry["notes"] = ("identity mismatch at this IP - likely a "
+                                  "different device; rescan instead")
+                log(f"{label}: identity mismatch at {ip}; refusing to patch")
+                return
+            for key in ("identity", "version", "version_num", "channel",
+                        "arch", "board", "serial", "macs", "fw_present",
+                        "fw_current", "fw_upgrade", "fw_status"):
+                if key in info:
+                    entry[key] = info[key]
+            m = core.re.search(r"([0-9]+)", entry.get("version_num") or "")
+            entry["major"] = int(m.group(1)) if m else entry.get("major", 0)
+            entry["baseline"] = core.baseline_for(
+                entry["major"], entry.get("channel", ""), CFG)
+            entry["retry_verify"] = False
+            entry["notes"] = "identity verified at this IP"
+            log(f"{label}: identity verified; re-checking update state")
         try:
             res = core.apply_update(conn, entry, CFG)
         except Exception as exc:
@@ -399,12 +471,16 @@ def run_firmware(ips: List[str], wait: bool) -> None:
             f"(max {max_parallel()} at a time)")
         opts = argparse.Namespace(wait=wait, dry_run=False)
         done = 0
+        def firmware_one(entry: Dict[str, Any]) -> None:
+            if STOP.is_set():
+                return
+            core.do_firmware_device(entry, CFG, CREDS, opts, track_conn)
+
         with ThreadPoolExecutor(
                 max_workers=min(max_parallel(), len(targets))) as ex:
             futures = {}
             for entry in targets:
-                futures[ex.submit(core.do_firmware_device, entry, CFG, CREDS,
-                                  opts, track_conn)] = entry
+                futures[ex.submit(firmware_one, entry)] = entry
             for future in as_completed(futures):
                 entry = futures[future]
                 try:
@@ -480,6 +556,41 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, page.encode("utf-8"),
                            "text/html; charset=utf-8")
             return
+        if path in ("/api/export.csv", "/api/log.txt"):
+            if not self.authorized():
+                self.send_json({"error": "forbidden"}, 403)
+                return
+            if path == "/api/export.csv":
+                with LOCK:
+                    entries = [dict(e) for e in CPES]
+                fields = ("ip", "identity", "serial", "macs", "board",
+                          "version_num", "channel", "baseline", "status",
+                          "security_status", "fw_current", "fw_upgrade",
+                          "fw_status", "previous_ip", "checked_at", "notes")
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(fields)
+                for entry in entries:
+                    writer.writerow([
+                        ",".join(entry.get("macs") or []) if f == "macs"
+                        else entry.get(f, "") for f in fields])
+                body = buf.getvalue().encode("utf-8")
+                ctype, filename = "text/csv; charset=utf-8", "cpe-plan.csv"
+            else:
+                with LOCK:
+                    lines = list(LOGS)
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+                ctype, filename = "text/plain; charset=utf-8", "cpe-log.txt"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path == "/api/state":
             if not self.authorized():
                 self.send_json({"error": "forbidden"}, 403)
@@ -512,6 +623,37 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             self.send_json({"ok": True})
+            return
+        if path == "/api/retry":
+            try:
+                data = self.read_json()
+            except Exception as exc:
+                self.send_json({"error": f"bad request: {exc}"}, 400)
+                return
+            ips = data.get("ips") or []
+            if not isinstance(ips, list):
+                self.send_json({"error": "ips must be a list"}, 400)
+                return
+            wanted = {str(ip) for ip in ips}
+            count = 0
+            with LOCK:
+                for entry in CPES:
+                    if entry.get("status") not in ("failed", "missing"):
+                        continue
+                    if wanted and entry["ip"] not in wanted:
+                        continue
+                    entry["status"] = "pending"
+                    entry["retry_verify"] = True
+                    entry["notes"] = ("retry requested; serial/MAC will be "
+                                      "checked before patching")
+                    count += 1
+            if not count:
+                self.send_json({"error": "no failed or missing devices to retry"},
+                               400)
+                return
+            save_plan()
+            log(f"Queued {count} failed/missing device(s) for a verified retry")
+            self.send_json({"ok": True, "count": count})
             return
         try:
             data = self.read_json()
@@ -990,6 +1132,11 @@ INDEX_HTML = r"""<!doctype html>
       <input id="search" class="search-input" type="search"
              placeholder="Search device, IP or board…" aria-label="Search devices">
       <button id="select-pending" class="btn ghost" type="button">Select pending</button>
+      <button id="select-visible" class="btn ghost" type="button">Select visible</button>
+      <button id="select-fw" class="btn ghost" type="button">Select firmware</button>
+      <button id="retry-btn" class="btn ghost" type="button">Retry failed</button>
+      <button id="csv-btn" class="btn ghost" type="button">Export CSV</button>
+      <button id="log-btn" class="btn ghost" type="button">Download log</button>
       <button id="refresh-btn" class="btn ghost" type="button">Refresh</button>
       <button id="skip-btn" class="btn ghost" type="button">Skip selected</button>
       <button id="patch-btn" class="btn danger" type="button">Patch selected</button>
@@ -1075,6 +1222,17 @@ async function api(path, options = {}) {
   return data;
 }
 
+function timeAgo(iso) {
+  if (!iso) return "unknown";
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  const secs = Math.max(0, (Date.now() - t) / 1000);
+  if (secs < 60) return "just now";
+  if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
+  return `${Math.floor(secs / 86400)}d ago`;
+}
+
 function statusPill(status) {
   const allowed = ["pending","completed","skipped","failed","rebooting",
                    "rebooted","patching","sent","missing"];
@@ -1142,10 +1300,10 @@ function row(cpe) {
     <td class="check"><input type="checkbox" data-ip="${esc(cpe.ip)}"
         ${selected.has(cpe.ip) ? "checked" : ""}
         ${canSelect ? "" : "disabled"}></td>
-    <td>${statusPill(cpe.status)}</td>
+    <td title="${esc(cpe.notes || "")}">${statusPill(cpe.status)}</td>
     <td><div class="host">${esc(cpe.identity || "-")}</div>
         <div class="sub">${esc(cpe.board || "")}</div></td>
-    <td class="mono">${esc(cpe.ip)}${cpe.ip_changed && cpe.previous_ip
+    <td class="mono" title="last checked ${esc(cpe.checked_at || "unknown")} (${esc(timeAgo(cpe.checked_at))})">${esc(cpe.ip)}${cpe.ip_changed && cpe.previous_ip
         ? `<div class="sub">was ${esc(cpe.previous_ip)}</div>` : ""}</td>
     <td class="mono">${esc(cpe.version_num || cpe.version || "?")}</td>
     <td class="mono">${esc(cpe.baseline || "-")}</td>
@@ -1251,6 +1409,14 @@ function render() {
   $("stop-btn").disabled = !running;
   $("stop-btn").textContent = running ? "Emergency stop" : "Stopped";
   $("select-pending").disabled = running || visiblePending.length === 0;
+  $("select-visible").disabled = running || visible.length === 0;
+  const fwEligible = cpes.filter((c) =>
+    c.fw_status === "upgrade" && c.status !== "missing");
+  $("select-fw").disabled = running || fwEligible.length === 0;
+  const retryable = cpes.filter((c) =>
+    ["failed", "missing"].includes(c.status));
+  $("retry-btn").disabled = running || retryable.length === 0;
+  $("retry-btn").textContent = `Retry failed/missing (${retryable.length})`;
   $("refresh-btn").disabled = running;
 
   $("log").textContent = (state.logs || []).join("\n");
@@ -1288,6 +1454,20 @@ async function poll() {
   }
 }
 
+document.addEventListener("keydown", (ev) => {
+  const tag = (document.activeElement || {}).tagName;
+  if (ev.key === "/" && tag !== "INPUT" && tag !== "TEXTAREA") {
+    ev.preventDefault();
+    $("search").focus();
+    $("search").select();
+  } else if (ev.key === "Escape" && document.activeElement === $("search")) {
+    $("search").value = "";
+    searchText = "";
+    render();
+    $("search").blur();
+  }
+});
+
 $("search").addEventListener("input", (ev) => {
   searchText = ev.target.value.trim().toLowerCase();
   render();
@@ -1312,6 +1492,71 @@ $("select-pending").addEventListener("click", () => {
   filteredCpes(state.cpes || []).filter((c) => c.status === "pending")
     .forEach((c) => selected.add(c.ip));
   render();
+});
+
+$("select-visible").addEventListener("click", () => {
+  filteredCpes(state.cpes).forEach((c) => {
+    if (c.status === "pending" ||
+        (c.fw_status === "upgrade" && c.status !== "missing"))
+      selected.add(c.ip);
+  });
+  render();
+});
+
+$("select-fw").addEventListener("click", () => {
+  state.cpes.forEach((c) => {
+    if (c.fw_status === "upgrade" && c.status !== "missing")
+      selected.add(c.ip);
+  });
+  render();
+});
+
+$("retry-btn").addEventListener("click", async () => {
+  const ips = state.cpes
+    .filter((c) => ["failed", "missing"].includes(c.status))
+    .map((c) => c.ip);
+  if (ips.length === 0) return;
+  if (!confirm(`Re-check ${ips.length} failed/missing device(s)?\n\n` +
+      "Missing devices are only patched if their serial/MAC still matches " +
+      "the old record at that IP.")) return;
+  try {
+    const res = await api("/api/retry", {
+      method: "POST", body: JSON.stringify({ ips })
+    });
+    selected.clear();
+    await refresh();
+    setFilter("pending");
+    toast(`${res.count} device(s) moved to pending - select and patch.`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+async function downloadFile(path, filename) {
+  const res = await fetch(path, { headers: { "X-CPE-Token": TOKEN } });
+  if (!res.ok) throw new Error("download failed (HTTP " + res.status + ")");
+  const blob = await res.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$("csv-btn").addEventListener("click", async () => {
+  try {
+    const stamp = new Date().toISOString().slice(0, 10);
+    await downloadFile("/api/export.csv", `cpe-plan-${stamp}.csv`);
+  } catch (err) { toast(err.message, true); }
+});
+
+$("log-btn").addEventListener("click", async () => {
+  try {
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    await downloadFile("/api/log.txt", `cpe-log-${stamp}.txt`);
+  } catch (err) { toast(err.message, true); }
 });
 
 $("refresh-btn").addEventListener("click", () => refresh());

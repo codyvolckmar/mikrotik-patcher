@@ -91,6 +91,9 @@ class TestWebUI(unittest.TestCase):
         self.assertIn("Upgrade firmware", body)
         self.assertIn("RouterBOARD", body)
         self.assertIn("Search device", body)
+        self.assertIn('id="select-visible"', body)
+        self.assertIn('id="retry-btn"', body)
+        self.assertIn('id="csv-btn"', body)
         self.assertNotIn('data-filter="eol"', body)
 
     def test_2_api_requires_token(self):
@@ -143,6 +146,62 @@ class TestWebUI(unittest.TestCase):
         self.assertTrue(conn.closed)
         web_ui.CPES.clear()
         web_ui.CREDS = None
+
+    def test_13_retry_refuses_wrong_device(self):
+        entry = {"ip": "192.0.2.90", "identity": "old-name",
+                 "serial": "OLDSERIAL", "macs": ["aa:bb:cc:dd:ee:ff"],
+                 "status": "pending", "retry_verify": True,
+                 "version_num": "7.24.1", "channel": "stable"}
+        web_ui.CPES.append(entry)
+        web_ui.CREDS = {"user": "u", "password": "p"}
+        conn = FakeConn()
+        info = {"identity": "different", "serial": "NEWSERIAL",
+                "macs": ["11:22:33:44:55:66"], "version_num": "7.25.3"}
+        with patch.object(core, "open_transport", return_value=(conn, "ssh")), \
+             patch.object(core, "fetch_device_info", return_value=info), \
+             patch.object(core, "apply_update") as apply:
+            web_ui.patch_device(entry)
+        self.assertEqual(entry["status"], "failed")
+        self.assertIn("identity mismatch", entry["notes"])
+        apply.assert_not_called()
+        self.assertTrue(conn.closed)
+        web_ui.CPES[:] = [c for c in web_ui.CPES if c["ip"] != "192.0.2.90"]
+        web_ui.CREDS = None
+
+    def test_11_retry_failed_and_missing(self):
+        web_ui.CPES.extend([
+            {"ip": "192.0.2.71", "identity": "bad", "status": "failed",
+             "serial": "SN71", "notes": "failed"},
+            {"ip": "192.0.2.72", "identity": "gone", "status": "missing",
+             "serial": "SN72", "notes": "missing"},
+        ])
+        status, body = self.request("/api/retry", "POST", {
+            "ips": ["192.0.2.71", "192.0.2.72"]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["count"], 2)
+        rows = {c["ip"]: c for c in self.state()["cpes"]
+                if c["ip"] in ("192.0.2.71", "192.0.2.72")}
+        self.assertEqual(rows["192.0.2.71"]["status"], "pending")
+        self.assertEqual(rows["192.0.2.72"]["status"], "pending")
+        self.assertTrue(rows["192.0.2.71"]["retry_verify"])
+        self.assertTrue(rows["192.0.2.72"]["retry_verify"])
+        web_ui.CPES[:] = [c for c in web_ui.CPES
+                          if c["ip"] not in ("192.0.2.71", "192.0.2.72")]
+
+    def test_12_export_csv_and_log(self):
+        web_ui.CPES.append({
+            "ip": "192.0.2.80", "identity": "export-me", "serial": "SN80",
+            "status": "completed", "notes": "hello", "checked_at": "now",
+        })
+        status, body = self.request("/api/export.csv")
+        self.assertEqual(status, 200)
+        self.assertIn("identity", body)
+        self.assertIn("export-me", body)
+        status, body = self.request("/api/log.txt")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body, str)
+        web_ui.CPES[:] = [c for c in web_ui.CPES
+                          if c["ip"] != "192.0.2.80"]
 
     def test_9_emergency_stop_endpoint(self):
         web_ui.STOP.clear()

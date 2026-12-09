@@ -443,6 +443,15 @@ def open_transport(host: str, open_ports: List[int], user: str, password: str,
     return None, None
 
 
+def parallel_workers(cfg: Dict, cap: int = 5) -> int:
+    """Bounded device concurrency (config update.max_parallel, default 5)."""
+    try:
+        value = int((cfg.get("update") or {}).get("max_parallel", cap))
+    except (TypeError, ValueError):
+        value = cap
+    return max(1, min(16, value))
+
+
 def run(conn, cmd: str, timeout: int = 180,
         confirm: Optional[str] = None) -> str:
     try:
@@ -1267,12 +1276,22 @@ def cmd_plan(args, cfg) -> None:
         except Exception:
             previous = []
     ts = datetime.datetime.now().isoformat(timespec="seconds")
-    cpes = []
-    for h in hosts:
-        print(f"  {h['ip']} ... ", end="", flush=True)
-        e = plan_one(h, creds, cfg, ts)
-        cpes.append(e)
-        print(f"{e.get('identity','?')}  {e.get('version_num','?')}  [{e.get('status')}]")
+    cpes: List[Dict[str, Any]] = []
+    workers = min(parallel_workers(cfg), max(1, len(hosts)))
+    print(f"  reading {len(hosts)} device(s), {workers} at a time")
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(plan_one, h, creds, cfg, ts): h for h in hosts}
+        for future in as_completed(futures):
+            host = futures[future]
+            try:
+                e = future.result()
+            except Exception as exc:
+                e = {"ip": host["ip"], "ports": host.get("ports") or [],
+                     "status": "skipped", "notes": f"query failed: {exc}"}
+            cpes.append(e)
+            print(f"  {e.get('ip','?')}  {e.get('identity','?')}  "
+                  f"{e.get('version_num','?')}  [{e.get('status')}]")
+    cpes.sort(key=lambda e: _ip_key(e.get("ip", "")))
     cpes = merge_plan_entries(previous, cpes)
     plan = {"baselines": cfg["baselines"], "created_at": ts, "cpes": cpes}
     save_state(plan, str(out))
@@ -1545,13 +1564,22 @@ def cmd_audit(args, cfg) -> None:
                     "hosts": hosts}, str(out))
         print(f"inventory saved: {out}")
 
-    print(f"auditing {len(hosts)} device(s) (read-only) ...")
-    rows = []
-    for h in hosts:
-        print(f"  {h['ip']} ... ", end="", flush=True)
-        row = audit_one(h, creds, cfg)
-        rows.append(row)
-        print(f"{row['hostname'] or '?'}  {row['version'] or '?'}  [{row['status']}]")
+    workers = min(parallel_workers(cfg), max(1, len(hosts)))
+    print(f"auditing {len(hosts)} device(s) (read-only), {workers} at a time ...")
+    rows: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(audit_one, h, creds, cfg): h for h in hosts}
+        for future in as_completed(futures):
+            host = futures[future]
+            try:
+                row = future.result()
+            except Exception as exc:
+                row = {"ip": host["ip"], "ports": host.get("ports") or [],
+                       "hostname": "", "version": "", "status": "error",
+                       "notes": f"query failed: {exc}"}
+            rows.append(row)
+            print(f"  {row.get('hostname') or row.get('ip','?')}  "
+                  f"{row.get('version') or '?'}  [{row.get('status')}]")
 
     rows.sort(key=lambda r: _ip_key(r["ip"]))
     print()

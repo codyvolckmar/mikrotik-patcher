@@ -138,9 +138,10 @@ If you prefer a browser:
 .venv/bin/python web_ui.py --iface eth0    # bind to a LAN interface
 ```
 
-Patching and firmware runs use up to `update.max_parallel` workers (default 5).
-**Emergency stop** stops starting new devices and closes active connections;
-any install already accepted still reboots.
+Patching, firmware and the per-device audit reads use up to
+`update.max_parallel` workers (default 5). **Emergency stop** stops starting new
+devices and closes active connections; any install already accepted still
+reboots.
 
 It serves a single-page UI on port 8765 (`http://127.0.0.1:8765/` by default,
 or the interface address with `--iface`):
@@ -152,10 +153,17 @@ or the interface address with `--iface`):
    **firmware**, **at baseline**, **skipped** or **failed** — to combine a
    status filter with the search. Click the active chip again (or **total**)
    to show everything.
-4. Tick devices (or **Select pending**) and press **Patch selected**.
+4. Tick devices, or use **Select pending**, **Select visible** or **Select
+   firmware**; then press **Patch selected** or **Upgrade firmware**.
 5. After the RouterOS reboot, use the **firmware** chip, tick those devices and
    press **Upgrade firmware**.
-6. Watch progress and the activity log; results are saved to `state/plan.json`.
+6. Use **Retry failed** to put failed/missing devices back in the queue. A
+   missing device is only patched if its serial/MAC still matches the old
+   record at that IP; otherwise it is refused as a likely reassigned address.
+7. Hover a status for the failure reason and the IP for “last checked”; press
+   `/` to focus search and `Esc` to clear it. **Export CSV** and **Download
+   log** save the current results and activity log.
+8. Watch progress and the activity log; results are saved to `state/plan.json`.
    Installs are sent without blocking; re-run the audit in ~10 minutes to
    verify versions. Use `--wait` on the CLI if you explicitly want to block.
 

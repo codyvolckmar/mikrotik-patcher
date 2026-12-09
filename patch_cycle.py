@@ -17,7 +17,7 @@ import datetime
 import importlib.util
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
@@ -97,13 +97,23 @@ def audit_with_plan(cfg: Dict, subnet: str, user: str, password: str) -> List[Di
     print("=" * 78)
     creds = {"user": user, "password": password}
     ts = datetime.datetime.now().isoformat(timespec="seconds")
-    entries = []
-    for host in hosts:
-        print(f"  {host['ip']} ... ", end="", flush=True)
-        entry = core.plan_one(host, creds, cfg, ts)
-        entries.append(entry)
-        print(f"{entry.get('identity', '?')}  {entry.get('version_num', '?')}  "
-              f"[{entry.get('status')}]")
+    entries: List[Dict[str, Any]] = []
+    workers = min(core.parallel_workers(cfg), max(1, len(hosts)))
+    print(f"  reading {len(hosts)} device(s), {workers} at a time")
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(core.plan_one, h, creds, cfg, ts): h
+                   for h in hosts}
+        for future in as_completed(futures):
+            host = futures[future]
+            try:
+                entry = future.result()
+            except Exception as exc:
+                entry = {"ip": host["ip"], "ports": host.get("ports") or [],
+                         "status": "skipped", "notes": f"query failed: {exc}"}
+            entries.append(entry)
+            print(f"  {entry.get('ip', '?')}  {entry.get('identity', '?')}  "
+                  f"{entry.get('version_num', '?')}  [{entry.get('status')}]")
+    entries.sort(key=lambda e: core._ip_key(e.get("ip", "")))
 
     plan = {"baselines": cfg["baselines"], "created_at": ts, "cpes": entries}
     plan_path = STATE_DIR / "plan.json"

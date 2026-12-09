@@ -52,6 +52,17 @@ class TestVersions(unittest.TestCase):
         self.assertIsNone(core.baseline_for(5, "stable", cfg))
 
 
+class TestConcurrency(unittest.TestCase):
+    def test_parallel_workers_is_bounded(self):
+        self.assertEqual(core.parallel_workers(
+            {"update": {"max_parallel": 5}}), 5)
+        self.assertEqual(core.parallel_workers(
+            {"update": {"max_parallel": 0}}), 1)
+        self.assertEqual(core.parallel_workers(
+            {"update": {"max_parallel": 99}}), 16)
+        self.assertEqual(core.parallel_workers({}), 5)
+
+
 class TestBaselineRefresh(unittest.TestCase):
     def test_parse_upgrade_feed(self):
         self.assertEqual(core.parse_upgrade_feed("7.25.3 1796645366\n"), "7.25.3")
