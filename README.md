@@ -172,9 +172,9 @@ Defaults live in `cpe_patcher.py` and `config.example.yaml`:
 
 | Branch | Default baseline |
 | --- | --- |
-| RouterOS 7 stable | `7.25.2` |
-| RouterOS 7 long-term | `7.24.7` |
-| RouterOS 6 (legacy) | `6.49.23` |
+| RouterOS 7 stable | `7.25.3` |
+| RouterOS 7 long-term | `7.24.8` |
+| RouterOS 6 (legacy) | `6.49.24` |
 
 Baselines are a **planning policy**: `scan`/`plan` use them to decide which
 devices are candidates. Actual patching follows the channel the device is

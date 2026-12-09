@@ -17,9 +17,9 @@
   vars:
     update_channel: stable
     baselines:
-      "6": "6.49.23"
-      "7": "7.25.2"
-      "7_longterm": "7.24.7"
+      "6": "6.49.24"
+      "7": "7.25.3"
+      "7_longterm": "7.24.8"
     patch_install: false
   tasks:
     - name: Read RouterOS version

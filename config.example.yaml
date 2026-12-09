@@ -8,15 +8,15 @@ credentials:
 
 # Re-check these versions against MikroTik release notes before each cycle.
 baselines:
-  v6: 6.49.23                    # current v6 legacy release
-  v7: 7.25.2                     # current v7 STABLE baseline (contains the 7.24.2 security fix)
-  v7_longterm: 7.24.7            # current v7 LONG-TERM baseline (contains the 7.23.4 security fix)
+  v6: 6.49.24                    # current v6 legacy release
+  v7: 7.25.3                     # current v7 STABLE baseline (contains the 7.24.2 security fix)
+  v7_longterm: 7.24.8            # current v7 LONG-TERM baseline (contains the 7.23.4 security fix)
 
 # OS security posture (used by the read-only 'audit' command and 'plan')
 security:
   v7_stable_fixed: 7.24.2        # first stable release with the fix
   v7_longterm_fixed: 7.23.4      # first long-term release with the fix
-  # v6 is legacy: 6.49.23 is the latest release and is always flagged as legacy
+  # v6 is legacy: 6.49.24 is the latest release and is always flagged as legacy
 
 scan:
   subnet:                          # Network to scan (e.g., 192.168.1.0/24). See patch_cycle.py for interactive mode.

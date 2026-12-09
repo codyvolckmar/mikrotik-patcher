@@ -24,7 +24,7 @@ cron. plan and patch stay interactive so a human approves every single device.
 Version pinning strategy:
   * RouterOS 7 (>= ~7.15): the updater supports ``set version=X`` -> exact baseline.
   * RouterOS 6: no version pin in the updater, it goes to the latest v6 stable
-    (6.49.23 is the current v6 legacy release -> the usual baseline). For exact pinning use
+    (6.49.24 is the current v6 legacy release -> the usual baseline). For exact pinning use
     --update-method npk which downloads the official .npk and uploads it via SFTP.
 """
 from __future__ import annotations
@@ -70,9 +70,9 @@ except Exception:  # pragma: no cover
     routeros_api = None
 
 VERSION = "1.0.0"
-DEFAULT_V6 = "6.49.23"   # latest v6 legacy release
-DEFAULT_V7 = "7.25.2"    # current v7 STABLE baseline (contains the 7.24.2 security fix)
-DEFAULT_V7_LT = "7.24.7" # current v7 LONG-TERM baseline (contains the 7.23.4 security fix)
+DEFAULT_V6 = "6.49.24"   # latest v6 legacy release
+DEFAULT_V7 = "7.25.3"    # current v7 STABLE baseline (contains the 7.24.2 security fix)
+DEFAULT_V7_LT = "7.24.8" # current v7 LONG-TERM baseline (contains the 7.23.4 security fix)
 DEFAULT_V7_FIX = "7.24.2"    # first stable release containing the known CVE fixes
 DEFAULT_V7_LT_FIX = "7.23.4" # first long-term release containing the known CVE fixes
 DEFAULT_PORTS = [22, 8291, 8728, 8729]
@@ -108,7 +108,7 @@ _MAC_RE = re.compile(
 )
 
 _UPDATE_RE = [
-    # RouterOS prints "latest-version: 7.25.2" (hyphen), older builds may use a space.
+    # RouterOS prints "latest-version: 7.25.3" (hyphen), older builds may use a space.
     re.compile(r"latest[- ]version:\s*([0-9]+(?:\.[0-9]+)+)", re.I),
     re.compile(r"version\s+([0-9]+(?:\.[0-9]+)+)\s+is\s+available", re.I),
     re.compile(r"([0-9]+(?:\.[0-9]+)+)\s+is\s+available", re.I),
@@ -564,7 +564,7 @@ def security_status(version: str, channel: str, cfg: Dict) -> Tuple[str, str]:
     m = re.search(r"([0-9]+)", version or "")
     major = int(m.group(1)) if m else 0
     if major == 6:
-        return "eol", "v6 is legacy - 6.49.23 is the latest release; plan a v7 migration"
+        return "eol", "v6 is legacy - 6.49.24 is the latest release; plan a v7 migration"
     if major == 7:
         ch = (channel or "").lower()
         is_lt = "long" in ch
@@ -1253,9 +1253,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_plan.add_argument("--inventory", default=None, help="scan JSON (default state/scan.json)")
     p_plan.add_argument("--baseline-v6", default=None)
     p_plan.add_argument("--baseline-v7", default=None,
-                        help="v7 stable baseline (default 7.25.2 - current stable)")
+                        help="v7 stable baseline (default 7.25.3 - current stable)")
     p_plan.add_argument("--baseline-v7-longterm", default=None,
-                        help="v7 long-term baseline (default 7.24.7 - current long-term)")
+                        help="v7 long-term baseline (default 7.24.8 - current long-term)")
     p_plan.add_argument("--user", default=None)
     p_plan.add_argument("--out", default=None, help="plan JSON path")
 
