@@ -132,7 +132,7 @@ class TestWebUI(unittest.TestCase):
             })
             self.assertEqual(status, 200, body)
             st = self.wait_idle()
-        self.assertEqual(st["cpes"][0]["status"], "rebooting")
+        self.assertEqual(st["cpes"][0]["status"], "sent")
         self.assertEqual(st["cpes"][0]["target_version"], core.DEFAULT_V7)
         install.assert_called_once_with(conn)
         self.assertTrue(conn.closed)

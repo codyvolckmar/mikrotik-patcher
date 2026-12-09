@@ -35,6 +35,8 @@ def main() -> int:
     ap.add_argument("--baseline", help="override target version")
     ap.add_argument("--channel", help="override update channel (stable / long-term)")
     ap.add_argument("--install", action="store_true", help="actually send the update")
+    ap.add_argument("--wait", action="store_true",
+                    help="wait for the device to go offline after install")
     ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     args = ap.parse_args()
 
@@ -105,12 +107,15 @@ def main() -> int:
     finally:
         conn.close()
 
-    print("✓ Update sent. Waiting for the device to reboot ...")
-    if core.wait_offline(cpe, cfg):
-        print("✓ Device rebooted. Re-run this check in a few minutes to confirm the version.")
-        return 0
-    print("⚠️  Device did not go offline within the timeout; check it manually.")
-    return 2
+    if args.wait:
+        print("Waiting for the device to go offline ...")
+        if core.wait_offline(cpe, cfg):
+            print("✓ Device rebooted. Re-run this check in a few minutes to confirm the version.")
+            return 0
+        print("⚠️  Device did not go offline within the timeout; check it manually.")
+        return 2
+    print("✓ Update sent. Re-run this check in a few minutes to verify the version.")
+    return 0
 
 
 if __name__ == "__main__":

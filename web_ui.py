@@ -283,9 +283,12 @@ def run_patch(ips: List[str], wait: bool) -> None:
             save_plan()
             set_job(done=i, total=len(targets))
         if wait:
-            set_job(message="Waiting for devices to reboot...")
+            set_job(message="Waiting for devices to go offline...")
             confirm_reboots(targets)
-            save_plan()
+        else:
+            core.mark_install_sent(targets)
+            log("Install commands sent; re-run the audit in ~10 minutes to verify")
+        save_plan()
         log("Patch run complete")
     except BaseException as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -420,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
             if not selected:
                 self.send_json({"error": "no pending devices in selection"}, 400)
                 return
-            wait = bool(data.get("wait", True))
+            wait = bool(data.get("wait", False))
             if not start_job("patch", lambda: run_patch(selected, wait)):
                 self.send_json({"error": "another job is already running"}, 409)
                 return
@@ -705,7 +708,7 @@ INDEX_HTML = r"""<!doctype html>
   .pill.completed { background:#e7f6ec; color:#067647; }
   .pill.skipped { background:#f2f4f7; color:#475467; }
   .pill.failed { background:#fee4e2; color:#b42318; }
-  .pill.rebooting, .pill.rebooted, .pill.patching {
+  .pill.rebooting, .pill.rebooted, .pill.patching, .pill.sent {
     background:#e8f0ff; color:#1d4ed8; }
   .sec { display:inline-flex; align-items:center; gap:5px; font-size:12px;
     font-weight:650; white-space:nowrap; }
@@ -884,7 +887,7 @@ async function api(path, options = {}) {
 
 function statusPill(status) {
   const allowed = ["pending","completed","skipped","failed","rebooting",
-                   "rebooted","patching"];
+                   "rebooted","patching","sent"];
   const cls = allowed.includes(status) ? status : "skipped";
   return `<span class="pill ${cls}">${esc(status || "?")}</span>`;
 }
@@ -1100,7 +1103,7 @@ $("patch-btn").addEventListener("click", async () => {
   try {
     await api("/api/patch", {
       method: "POST",
-      body: JSON.stringify({ ips: Array.from(selected), wait: true })
+      body: JSON.stringify({ ips: Array.from(selected) })
     });
     selected.clear();
     poll();

@@ -34,6 +34,6 @@ update:
   npk_cache: ./npk-cache
 
 reboot:
-  offline_timeout: 240           # max seconds to wait for the device to go down
+  offline_timeout: 240           # only used with --wait (device going down)
 
 state_dir: ./state               # scan.json / plan.json live here

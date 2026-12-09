@@ -877,6 +877,15 @@ def do_patch_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
         conn.close()
 
 
+def mark_install_sent(entries: List[Dict[str, Any]]) -> None:
+    """Mark installs as sent without claiming the reboot was observed."""
+    for entry in entries:
+        if entry.get("status") == "rebooting":
+            entry["status"] = "sent"
+            entry["notes"] = ("install sent; re-run scan/plan in ~10 minutes "
+                              "to verify the version")
+
+
 def run_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts, state_path: str, state: Dict) -> None:
     print(f"=> {cpe['identity']:<22} {cpe['ip']:<16} {cpe.get('version_num','?'):<10} "
           f"-> baseline {cpe.get('baseline','?')}")
@@ -886,17 +895,20 @@ def run_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts, state_path: st
         do_patch_device(cpe, cfg, creds, opts)
         save_state(state, state_path)
     if cpe["status"] == "rebooting":
-        if not wait_offline(cpe, cfg):
-            cpe["status"] = "failed"
-            cpe["notes"] = "device never went offline after install"
-            save_state(state, state_path)
-            return
-        cpe["status"] = "rebooted"
-        cpe["notes"] = "install issued; reboot confirmed — verify on next scan/plan cycle"
+        if getattr(opts, "wait", False):
+            if not wait_offline(cpe, cfg):
+                cpe["status"] = "failed"
+                cpe["notes"] = "device never went offline after install"
+                save_state(state, state_path)
+                return
+            cpe["status"] = "rebooted"
+            cpe["notes"] = "install issued; reboot confirmed — verify on next scan/plan cycle"
+        else:
+            mark_install_sent([cpe])
         save_state(state, state_path)
     stat = {"completed": "OK", "failed": "FAILED", "rebooted": "REBOOTED",
-            "pending": "PENDING", "patching": "PATCHING", "skipped": "SKIPPED"}.get(
-        cpe["status"], cpe["status"])
+            "sent": "SENT", "pending": "PENDING", "patching": "PATCHING",
+            "skipped": "SKIPPED"}.get(cpe["status"], cpe["status"])
     print(f"  -> {stat:<10} {cpe.get('notes','')}")
 
 
@@ -1095,8 +1107,8 @@ def cmd_patch(args, cfg) -> None:
 
 
 STATUS_LABEL = {"pending": "pending", "patching": "patching", "rebooting": "rebooting",
-                "rebooted": "rebooted", "completed": "done", "failed": "failed",
-                "skipped": "skipped"}
+                "rebooted": "rebooted", "sent": "sent", "completed": "done",
+                "failed": "failed", "skipped": "skipped"}
 
 
 def cmd_report(args, cfg) -> None:
@@ -1251,6 +1263,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_patch.add_argument("--plan", default=None, help="plan JSON (default state/plan.json)")
     p_patch.add_argument("--user", default=None)
     p_patch.add_argument("--auto", action="store_true", help="approve all without prompting")
+    p_patch.add_argument("--wait", action="store_true",
+                         help="wait for each device to go offline after install")
     p_patch.add_argument("--dry-run", action="store_true", help="show commands only")
 
     p_audit = sub.add_parser("audit", parents=[common],

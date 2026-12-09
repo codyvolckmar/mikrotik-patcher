@@ -173,6 +173,12 @@ class TestUpdateLogic(unittest.TestCase):
         self.assertTrue(res.get("error"))
         self.assertIn("output: empty", res["notes"][-1])
 
+    def test_mark_install_sent_is_not_reboot_confirmation(self):
+        entries = [{"status": "rebooting", "notes": "install issued; rebooting"}]
+        core.mark_install_sent(entries)
+        self.assertEqual(entries[0]["status"], "sent")
+        self.assertIn("re-run", entries[0]["notes"])
+
     def test_testing_channel_is_not_forced_to_stable(self):
         cpe = self.cpe("7.26.1", channel="testing")
         conn = FakeConn({"/system package update check-for-updates":

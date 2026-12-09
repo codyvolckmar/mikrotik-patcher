@@ -211,7 +211,7 @@ def confirm_reboots(entries: List[Dict[str, Any]], cfg: Dict, enabled: bool = Tr
 
 
 def approve_and_patch(plan: Dict, cfg: Dict, creds: Dict[str, str],
-                      assume_yes: bool, dry_run: bool, wait: bool = True) -> None:
+                      assume_yes: bool, dry_run: bool, wait: bool = False) -> None:
     entries = plan["cpes"]
     pending = [e for e in entries if e["status"] == "pending"]
     if not pending:
@@ -262,7 +262,10 @@ def approve_and_patch(plan: Dict, cfg: Dict, creds: Dict[str, str],
         core.save_state(plan, str(plan_path))
 
     if not dry_run:
-        confirm_reboots(entries, cfg, enabled=wait)
+        if wait:
+            confirm_reboots(entries, cfg, enabled=True)
+        else:
+            core.mark_install_sent(entries)
         core.save_state(plan, str(plan_path))
 
 
@@ -275,7 +278,8 @@ def final_report(plan: Dict, dry_run: bool) -> None:
     print("FINAL REPORT")
     print("=" * 78)
     core.render_table(entries)
-    for status in ("completed", "rebooted", "rebooting", "failed", "skipped", "pending"):
+    for status in ("completed", "rebooted", "rebooting", "sent", "failed",
+                   "skipped", "pending"):
         if counts.get(status):
             print(f"  {status:<12} {counts[status]}")
     if dry_run:
@@ -293,7 +297,9 @@ def main() -> int:
     ap.add_argument("--read-only", action="store_true", help="audit only; never changes devices")
     ap.add_argument("--yes", action="store_true", help="approve every pending device without prompting")
     ap.add_argument("--dry-run", action="store_true", help="show what would be done, change nothing")
-    ap.add_argument("--no-wait", action="store_true", help="do not wait for devices to reboot")
+    ap.add_argument("--wait", action="store_true",
+                    help="wait for devices to go offline after install")
+    ap.add_argument("--no-wait", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     cfg = core.load_config(config_path(args.config))
@@ -350,7 +356,8 @@ def main() -> int:
                 print(f"  {e.get('identity', e['ip'])}: {e.get('version_num')} -> {e.get('baseline')}")
         return 0
 
-    approve_and_patch(plan, cfg, creds, args.yes, args.dry_run, wait=not args.no_wait)
+    approve_and_patch(plan, cfg, creds, args.yes, args.dry_run,
+                      wait=args.wait and not args.no_wait)
     final_report(plan, args.dry_run)
     return 0
 

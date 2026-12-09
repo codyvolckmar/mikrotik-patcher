@@ -106,6 +106,8 @@ or the interface address with `--iface`):
    active chip again (or **total**) to show everything.
 4. Tick devices (or **Select pending**) and press **Patch selected**.
 5. Watch progress and the activity log; results are saved to `state/plan.json`.
+   Installs are sent without blocking; re-run the audit in ~10 minutes to
+   verify versions. Use `--wait` on the CLI if you explicitly want to block.
 
 The last plan is reloaded after a restart (the activity log shows
 `Loaded N device(s)`). Credentials are not persisted, so after a restart use
@@ -138,7 +140,7 @@ requires `--allow-remote`. Credentials live in server memory only;
 | Command | Purpose |
 | --- | --- |
 | `web_ui.py` | Local browser UI for scan/audit/approve/patch |
-| `patch_cycle.py` | Interactive scan → plan → approve → patch → reboot check |
+| `patch_cycle.py` | Interactive scan → plan → approve → patch (verify by re-audit) |
 | `test_patch.py --ip IP` | Inspect one device; `--install` to patch it |
 | `cpe_patcher.py audit --subnet CIDR` | Read-only scan + version report |
 | `cpe_patcher.py scan --subnet CIDR` | Discover devices, write `state/scan.json` |
@@ -156,7 +158,7 @@ Useful flags:
 python3 patch_cycle.py --subnet 10.0.0.0/24 --read-only   # audit only
 python3 patch_cycle.py --subnet 10.0.0.0/24 --dry-run    # show targets, no changes
 python3 patch_cycle.py --subnet 10.0.0.0/24 --yes        # approve all (careful)
-python3 patch_cycle.py --no-wait                         # don't wait for reboots
+python3 patch_cycle.py --wait                            # wait for devices to go offline
 python3 cpe_patcher.py audit --subnet 10.0.0.0/24 --json --out state/audit.json
 .venv/bin/python web_ui.py --open                         # browser UI
 ```
