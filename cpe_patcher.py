@@ -24,7 +24,7 @@ cron. plan and patch stay interactive so a human approves every single device.
 Version pinning strategy:
   * RouterOS 7 (>= ~7.15): the updater supports ``set version=X`` -> exact baseline.
   * RouterOS 6: no version pin in the updater, it goes to the latest v6 stable
-    (6.49.18 is the final v6 -> the usual baseline). For exact pinning use
+    (6.49.23 is the current v6 legacy release -> the usual baseline). For exact pinning use
     --update-method npk which downloads the official .npk and uploads it via SFTP.
 """
 from __future__ import annotations
@@ -70,9 +70,11 @@ except Exception:  # pragma: no cover
     routeros_api = None
 
 VERSION = "1.0.0"
-DEFAULT_V6 = "6.49.18"   # final v6 stable (EOL - no further security fixes)
-DEFAULT_V7 = "7.24.2"    # v7 STABLE baseline - SECURITY FIXED (stable <= 7.24.1 is vulnerable)
-DEFAULT_V7_LT = "7.23.4" # v7 LONG-TERM baseline - SECURITY FIXED (long-term <= 7.23.3 is vulnerable)
+DEFAULT_V6 = "6.49.23"   # latest v6 legacy release
+DEFAULT_V7 = "7.25.2"    # current v7 STABLE baseline (contains the 7.24.2 security fix)
+DEFAULT_V7_LT = "7.24.7" # current v7 LONG-TERM baseline (contains the 7.23.4 security fix)
+DEFAULT_V7_FIX = "7.24.2"    # first stable release containing the known CVE fixes
+DEFAULT_V7_LT_FIX = "7.23.4" # first long-term release containing the known CVE fixes
 DEFAULT_PORTS = [22, 8291, 8728, 8729]
 STATUS_ACTIVE = ("pending", "patching", "rebooting")
 
@@ -90,7 +92,6 @@ def parse_version(s: str) -> Tuple[int, ...]:
 
 def version_compare(a: str, b: str) -> int:
     A, B = parse_version(a), parse_version(b)
-    pad = (0,) * (3 - len(A))
     a_p = A + (0,) * (3 - len(A))
     b_p = B + (0,) * (3 - len(B))
     return (a_p > b_p) - (a_p < b_p)
@@ -107,7 +108,8 @@ _MAC_RE = re.compile(
 )
 
 _UPDATE_RE = [
-    re.compile(r"latest\s+version:\s*([0-9]+(?:\.[0-9]+)+)", re.I),
+    # RouterOS prints "latest-version: 7.25.2" (hyphen), older builds may use a space.
+    re.compile(r"latest[- ]version:\s*([0-9]+(?:\.[0-9]+)+)", re.I),
     re.compile(r"version\s+([0-9]+(?:\.[0-9]+)+)\s+is\s+available", re.I),
     re.compile(r"([0-9]+(?:\.[0-9]+)+)\s+is\s+available", re.I),
 ]
@@ -162,9 +164,11 @@ def ssh_banner(ip: str, timeout: float) -> Optional[str]:
 DEFAULT_CONFIG: Dict[str, Any] = {
     "credentials": {"username": None, "password_env": "MIKROTIK_PASSWORD"},
     "baselines": {"v6": DEFAULT_V6, "v7": DEFAULT_V7, "v7_longterm": DEFAULT_V7_LT},
-    "security": {"v7_stable_fixed": DEFAULT_V7, "v7_longterm_fixed": DEFAULT_V7_LT},
+    "security": {"v7_stable_fixed": DEFAULT_V7_FIX,
+                 "v7_longterm_fixed": DEFAULT_V7_LT_FIX},
     "scan": {"subnet": None, "ports": DEFAULT_PORTS, "threads": 128, "timeout": 0.7},
     "update": {"method": "auto", "channel": "stable",
+               "preserve_channel": True, "pin_baseline": False,
                "check_timeout": 240, "npk_cache": "./npk-cache"},
     "reboot": {"offline_timeout": 240},
     "state_dir": "./state",
@@ -306,22 +310,34 @@ class APITransport:
             host, port, user, password, use_ssl,
         )
         self._api = None
+        self._pool = None
 
     def connect(self) -> None:
         if routeros_api is None:
             raise RuntimeError("routeros_api not installed (pip install -r requirements.txt)")
         import inspect
 
+        # RouterOS ships a self-signed certificate, so verification is disabled
+        # by default; this tool is meant for a trusted management network.
         kw = {"port": self.port, "username": self.user, "password": self.password,
-              "plaintext_login": True, "use_ssl": self.use_ssl}
+              "plaintext_login": True, "use_ssl": self.use_ssl,
+              "ssl_verify": False, "ssl_verify_hostname": False}
         sig = inspect.signature(routeros_api.RouterOsApiPool.__init__)
         kw = {k: v for k, v in kw.items() if k in sig.parameters}
         pool = routeros_api.RouterOsApiPool(self.host, **kw)
+        self._pool = pool
         self._api = pool.get_api()
+
+    MODIFIERS = {"detail"}
 
     @staticmethod
     def _split(cmd: str) -> Tuple[str, Optional[str], Dict[str, str]]:
-        """'/system/package/update set channel=stable' -> ('/system/package/update','set',{...})"""
+        """'/system/package/update set channel=stable' -> ('/system/package/update','set',{...})
+
+        RouterOS CLI accepts both '/system/package/update' and '/system package update';
+        the API needs the slash-separated form.  A bare word after the verb (e.g.
+        'print detail') is an argument, not part of the path.
+        """
         path_parts: List[str] = []
         verb: Optional[str] = None
         params: Dict[str, str] = {}
@@ -333,9 +349,13 @@ class APITransport:
                 params[k.strip()] = v
             elif verb is None and t in KNOWN_VERBS:
                 verb = t
-            else:
+            elif verb is not None and t in APITransport.MODIFIERS:
+                params[t] = ""
+            elif verb is None:
                 path_parts.append(t)  # space-style path continuation
-        path = "".join(path_parts) or "/"
+            # anything else after the verb is an unsupported positional arg: ignore
+        clean = [x.strip("/") for x in path_parts if x.strip("/")]
+        path = "/" + "/".join(clean) if clean else "/"
         if verb is None and path.count("/") > 1 and path.rsplit("/", 1)[-1] in KNOWN_VERBS:
             path, verb = path.rsplit("/", 1)
         return path, verb, params
@@ -347,7 +367,8 @@ class APITransport:
         lines = []
         for row in rows:
             if isinstance(row, dict):
-                lines.append(" ".join(f"{k}: {v}" for k, v in row.items()))
+                # One key per line: parse_kv()/parse_update_latest() expect that.
+                lines.append("\n".join(f"{k}: {v}" for k, v in row.items()))
             else:
                 lines.append(str(row))
         return "\n".join(lines)
@@ -372,7 +393,13 @@ class APITransport:
         return self._fmt(out)
 
     def close(self) -> None:
+        if self._pool is not None:
+            try:
+                self._pool.disconnect()
+            except Exception:
+                pass
         self._api = None
+        self._pool = None
 
 
 def open_transport(host: str, open_ports: List[int], user: str, password: str,
@@ -537,12 +564,12 @@ def security_status(version: str, channel: str, cfg: Dict) -> Tuple[str, str]:
     m = re.search(r"([0-9]+)", version or "")
     major = int(m.group(1)) if m else 0
     if major == 6:
-        return "eol", "v6 is EOL - 6.49.18 is final, no further security fixes"
+        return "eol", "v6 is legacy - 6.49.23 is the latest release; plan a v7 migration"
     if major == 7:
         ch = (channel or "").lower()
         is_lt = "long" in ch
-        fix = (cfg["security"].get("v7_longterm_fixed", DEFAULT_V7_LT) if is_lt
-               else cfg["security"].get("v7_stable_fixed", DEFAULT_V7))
+        fix = (cfg["security"].get("v7_longterm_fixed", DEFAULT_V7_LT_FIX) if is_lt
+               else cfg["security"].get("v7_stable_fixed", DEFAULT_V7_FIX))
         train = "long-term" if is_lt else "stable"
         if version_compare(version, fix) < 0:
             return "vulnerable", f"v7 {train} < {fix} - VULNERABLE (fixed in {fix})"
@@ -590,7 +617,10 @@ def plan_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict, ts: str) ->
     conn, transport = open_transport(host["ip"], ports, creds["user"], creds["password"])
     if conn is None:
         entry["status"] = "skipped"
-        entry["notes"] = "no reachable transport (ssh 22 / api 8728 / api-ssl 8729)"
+        if any(p in ports for p in (22, 8728, 8729)):
+            entry["notes"] = "login rejected (wrong user/password or API/SSH disabled?)"
+        else:
+            entry["notes"] = "no reachable transport (winbox only?)"
         return entry
     try:
         info = fetch_device_info(conn)
@@ -625,7 +655,7 @@ def plan_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict, ts: str) ->
                 [entry.get("notes", ""), entry.get("security_note", "VULNERABLE")] if x)
         elif entry["security_status"] == "eol":
             entry["notes"] = "; ".join(x for x in
-                [entry.get("notes", ""), entry.get("security_note", "v6 EOL")] if x)
+                [entry.get("notes", ""), entry.get("security_note", "v6 legacy")] if x)
     else:
         entry["baseline"] = None
         entry["status"] = "skipped"
@@ -638,33 +668,61 @@ def plan_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict, ts: str) ->
 # ----------------------------------------------------------------------------
 
 def do_auto_update(conn, cpe: Dict, cfg: Dict) -> Dict[str, Any]:
+    """Update to whatever the device's own release channel offers.
+
+    By default the device's existing channel (stable, long-term, testing, ...)
+    is preserved and no version is pinned.  Set update.pin_baseline=true to
+    force baselines.v7 / baselines.v7_longterm instead.
+    """
     base, major = cpe["baseline"], cpe.get("major", 0)
-    ch = (cpe.get("channel") or "").lower()
-    channel = "long-term" if "long" in ch else cfg["update"].get("channel", "stable")
-    notes: List[str] = [f"channel={channel}"]
-    run(conn, f"/system package update set channel={channel}")
+    current = cpe["version_num"]
+    device_channel = (cpe.get("channel") or "").strip()
+    preserve = bool(cfg["update"].get("preserve_channel", True))
+    pin_baseline = bool(cfg["update"].get("pin_baseline", False))
+    notes: List[str] = []
+
+    if preserve and device_channel:
+        channel = device_channel
+        notes.append(f"channel={channel} (preserved)")
+    else:
+        channel = cfg["update"].get("channel", "stable")
+        run(conn, f"/system package update set channel={channel}")
+        notes.append(f"channel={channel}")
+
     pinned = False
-    if major >= 7:
+    if pin_baseline and major >= 7 and base:
         try:
             run(conn, f"/system package update set version={base}")
             pinned = True
             notes.append(f"pinned updater to {base}")
         except Exception:
-            notes.append("version pin not supported on this build; going to latest stable")
+            notes.append("version pin not supported; using channel latest")
+    else:
+        notes.append("using channel latest")
+
     out = run(conn, "/system package update check-for-updates",
               timeout=int(cfg["update"].get("check_timeout", 240)))
     latest = parse_update_latest(out)
     if not latest:
-        notes.append("check-for-updates: no newer version reported")
-        return {"install_needed": False, "latest": None, "pinned": pinned, "notes": notes}
-    if version_compare(latest, cpe["version_num"]) <= 0:
-        notes.append(f"updater reports {latest}; device already at {cpe['version_num']}")
+        snippet = " ".join((out or "").split())[:180]
+        notes.append(f"check-for-updates gave no version (output: {snippet or 'empty'})")
+        # A no-op write to the existing channel distinguishes a read-only account
+        # from a genuinely quiet updater.
+        if device_channel:
+            try:
+                run(conn, f"/system package update set channel={device_channel}")
+            except Exception as exc:
+                notes.append(f"write test failed (read-only account?): {exc}")
+                return {"install_needed": False, "latest": None, "pinned": pinned,
+                        "error": f"cannot write to device: {exc}", "notes": notes}
+        return {"install_needed": False, "latest": None, "pinned": pinned,
+                "error": "check-for-updates returned no version", "notes": notes}
+    if version_compare(latest, current) <= 0:
+        notes.append(f"updater reports {latest}; device already at {current}")
         return {"install_needed": False, "latest": latest, "pinned": pinned, "notes": notes}
     if pinned and version_compare(latest, base) != 0:
-        notes.append(f"WARNING: updater reports {latest}, expected {base}")
-    if not pinned and version_compare(latest, base) < 0:
-        notes.append(f"WARNING: latest stable {latest} is below baseline {base}")
-    print(f"  update ready: {cpe['version_num']} -> {latest} (baseline {base})")
+        notes.append(f"WARNING: updater reports {latest}, expected pinned {base}")
+    print(f"  update ready: {current} -> {latest} ({channel})")
     return {"install_needed": True, "latest": latest, "pinned": pinned, "notes": notes}
 
 
@@ -737,6 +795,16 @@ def run_install(conn) -> None:
     time.sleep(5)
 
 
+def run_reboot(conn) -> None:
+    """Apply an uploaded .npk: RouterOS installs packages from root on boot."""
+    print("  rebooting to apply uploaded package ... (connection drop is expected)")
+    try:
+        conn.run("/system reboot", timeout=60)
+    except Exception:
+        pass  # connection died = normal
+    time.sleep(5)
+
+
 def wait_offline(cpe: Dict, cfg: Dict) -> bool:
     deadline = time.time() + int(cfg["reboot"].get("offline_timeout", 240))
     ports = cpe.get("ports") or [22, 8728]
@@ -749,6 +817,33 @@ def wait_offline(cpe: Dict, cfg: Dict) -> bool:
     return False
 
 
+def verify_write_access(conn, cpe: Dict) -> Optional[str]:
+    """Idempotent write probe: catches read-only accounts before patching."""
+    channel = (cpe.get("channel") or "").strip()
+    if not channel:
+        return None
+    try:
+        # Setting the existing channel to itself changes nothing but proves write.
+        run(conn, f"/system package update set channel={channel}")
+        return None
+    except Exception as exc:
+        return (f"account cannot write to the updater (read-only group?): {exc}")
+
+
+def apply_update(conn, cpe: Dict, cfg: Dict) -> Dict[str, Any]:
+    """Run the configured update check/pin for an already-connected device."""
+    denied = verify_write_access(conn, cpe)
+    if denied:
+        return {"install_needed": False, "latest": None, "pinned": False,
+                "error": denied, "notes": [denied]}
+    method = cfg["update"].get("method", "auto")
+    if method == "auto":
+        return do_auto_update(conn, cpe, cfg)
+    if method == "npk":
+        return do_npk_update(conn, cpe, cfg)
+    raise RuntimeError(f"unknown update method: {method}")
+
+
 def do_patch_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
     conn, transport = open_transport(cpe["ip"], cpe.get("ports") or [],
                                      creds["user"], creds["password"])
@@ -757,17 +852,15 @@ def do_patch_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
         cpe["notes"] = "cannot connect at patch time"
         return
     try:
-        method = cfg["update"].get("method", "auto")
-        if method == "auto":
-            res = do_auto_update(conn, cpe, cfg)
-        elif method == "npk":
-            res = do_npk_update(conn, cpe, cfg)
-        else:
-            raise RuntimeError(f"unknown update method: {method}")
+        res = apply_update(conn, cpe, cfg)
         cpe["notes"] = "; ".join(res["notes"]) or cpe.get("notes", "")
+        if res.get("error"):
+            cpe["status"] = "failed"
+            cpe["notes"] = "; ".join(x for x in (cpe["notes"], res["error"]) if x)
+            return
         if not res["install_needed"]:
             cpe["status"] = "completed"
-            cpe["notes"] += "; nothing to install"
+            cpe["notes"] = "; ".join(x for x in (cpe["notes"], "nothing to install") if x)
             return
         if opts.dry_run:
             print("  [dry-run] would run: /system package update install")
@@ -775,7 +868,10 @@ def do_patch_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
             return
         if res.get("pinned") and res.get("latest"):
             cpe["target_version"] = res["latest"]
-        run_install(conn)
+        if cfg["update"].get("method") == "npk":
+            run_reboot(conn)
+        else:
+            run_install(conn)
         cpe["status"] = "rebooting"
     finally:
         conn.close()
@@ -858,7 +954,7 @@ def cmd_plan(args, cfg) -> None:
     print(f"plan saved: {out}  (done={done} pending={pend} skipped={skip})")
 
 
-# (HTML reporting removed - use patch_cycle.py for version audits)
+def audit_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict) -> Dict[str, Any]:
     """Read-only: identity + OS version + arch/board. No set/install commands."""
     ip = host["ip"]
     ports = host.get("ports") or probe_ports(ip, cfg["scan"]["ports"], cfg["scan"]["timeout"])
@@ -909,11 +1005,6 @@ def cmd_plan(args, cfg) -> None:
     return row
 
 
-
-
-# (HTML reporting removed)
-
-def 
 def _ip_key(ip: str):
     try:
         return socket.inet_aton(ip)
@@ -922,7 +1013,7 @@ def _ip_key(ip: str):
 
 
 
-def _render_table(entries: List[Dict]) -> None:
+def render_table(entries: List[Dict]) -> None:
     print()
     print(f"{'#':<3} {'STATUS':<10} {'HOSTNAME':<22} {'IP':<16} {'CURRENT':<10} {'BASELINE':<10} NOTES")
     print("-" * 100)
@@ -942,7 +1033,7 @@ def run_patch_loop(entries: List[Dict], cfg: Dict, creds: Dict[str, str],
         if e["status"] not in STATUS_ACTIVE:
             idx += 1
             continue
-        _render_table(entries)
+        render_table(entries)
         if opts.auto:
             choice = str(idx + 1)
         else:
@@ -986,9 +1077,11 @@ def cmd_patch(args, cfg) -> None:
         if args.dry_run:
             print("dry-run mode - showing update plan, not executing")
             for e in active:
+                ch = "long-term" if "long" in (e.get("channel") or "").lower() \
+                    else cfg["update"].get("channel", "stable")
                 print(f"  {e.get('identity'):<22} {e['ip']:<16} "
                       f"{e.get('version_num','?')} -> baseline {e.get('baseline')}")
-                print("      /system package update set channel=stable")
+                print(f"      /system package update set channel={ch}")
                 if e.get("major", 0) >= 7:
                     print(f"      /system package update set version={e.get('baseline')}")
                 print("      /system package update check-for-updates")
@@ -1010,12 +1103,13 @@ def cmd_report(args, cfg) -> None:
     plan_path = Path(args.plan or f"{cfg['state_dir']}/plan.json")
     state = load_state(str(plan_path))
     entries = state["cpes"]
-    _render_table(entries)
+    render_table(entries)
     counts: Dict[str, int] = {}
     for e in entries:
         s = STATUS_LABEL.get(e.get("status", "?"), "?")
         counts[s] = counts.get(s, 0) + 1
-    print("summary: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    print("summary: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+                        or "no devices"))
     if args.json:
         print(json.dumps(state, indent=2))
 
@@ -1025,7 +1119,7 @@ def cmd_inventory(args, cfg) -> None:
     state = load_state(str(plan_path))
     entries = [e for e in state["cpes"]
                if e["status"] in STATUS_ACTIVE and e.get("identity")]
-    user = cfg["credentials"].get("username")
+    user = getattr(args, "user", None) or cfg["credentials"].get("username")
     if not user:
         raise SystemExit("username required for inventory export (pass --user or set credentials.username)")
     lines = ["[cpe_pending]"]
@@ -1038,11 +1132,88 @@ def cmd_inventory(args, cfg) -> None:
             if pw:
                 line += f" ansible_ssh_pass={pw}"
         lines.append(line)
+    if args.include_pass:
+        print("WARNING: inventory contains a plaintext password; protect/delete it after use",
+              file=sys.stderr)
     if args.out:
-        Path(args.out).write_text("\n".join(lines) + "\n")
+        out = Path(args.out)
+        out.write_text("\n".join(lines) + "\n")
+        if args.include_pass:
+            os.chmod(out, 0o600)
         print(f"ansible inventory saved: {args.out} ({len(entries)} host(s))")
     else:
         print("\n".join(lines))
+
+
+AUDIT_STATUS_ORDER = ["vulnerable", "update", "ok", "eol-other", "no transport",
+                     "auth-failed", "unreachable", "error", "other"]
+
+
+def cmd_audit(args, cfg) -> None:
+    """Read-only scan + version/security audit. Never sends set/install."""
+    resolve_baselines(cfg, args, interactive=False)
+    creds = resolve_credentials(cfg, args)
+
+    if args.inventory:
+        state = load_state(args.inventory)
+        hosts = [h for h in state.get("hosts", []) if h.get("mikrotik")]
+    else:
+        subnet = args.subnet or cfg["scan"].get("subnet")
+        if not subnet:
+            raise SystemExit("no subnet: pass --subnet or set scan.subnet in config.yaml")
+        if args.ports:
+            cfg["scan"]["ports"] = [int(x) for x in args.ports.split(",") if x.strip()]
+        if args.threads:
+            cfg["scan"]["threads"] = args.threads
+        if args.timeout:
+            cfg["scan"]["timeout"] = args.timeout
+        hosts = scan_subnet(subnet, cfg)
+        out = Path(cfg["state_dir"]) / "scan.json"
+        save_state({"scan": {"spec": subnet,
+                             "at": datetime.datetime.now().isoformat(timespec="seconds")},
+                    "hosts": hosts}, str(out))
+        print(f"inventory saved: {out}")
+
+    print(f"auditing {len(hosts)} device(s) (read-only) ...")
+    rows = []
+    for h in hosts:
+        print(f"  {h['ip']} ... ", end="", flush=True)
+        row = audit_one(h, creds, cfg)
+        rows.append(row)
+        print(f"{row['hostname'] or '?'}  {row['version'] or '?'}  [{row['status']}]")
+
+    rows.sort(key=lambda r: _ip_key(r["ip"]))
+    print()
+    print(f"{'STATUS':<12} {'HOSTNAME':<24} {'IP':<16} {'VERSION':<10} "
+          f"{'CHANNEL':<10} {'BASELINE':<10} {'KNOWN CVE':<12} NOTES")
+    print("-" * 120)
+    for r in rows:
+        print(f"{r['status'][:12]:<12} {(r['hostname'] or '-')[:24]:<24} {r['ip']:<16} "
+              f"{(r['version'] or '?')[:10]:<10} {(r.get('channel') or '-')[:10]:<10} "
+              f"{str(r.get('baseline') or '-')[:10]:<10} "
+              f"{(r.get('security_status') or '-')[:12]:<12} {(r.get('notes') or '')[:36]}")
+
+    counts: Dict[str, int] = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    print()
+    if counts:
+        print("summary: " + ", ".join(f"{k}={counts[k]}" for k in
+                                      sorted(counts, key=lambda x: (AUDIT_STATUS_ORDER.index(x)
+                                                                    if x in AUDIT_STATUS_ORDER else 99, x))))
+    else:
+        print("summary: no devices found")
+    vulnerable = counts.get("vulnerable", 0) + counts.get("eol-other", 0)
+    if vulnerable:
+        print(f"ATTENTION: {vulnerable} device(s) need an update.")
+
+    if args.out:
+        audit = {"created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                 "baselines": cfg["baselines"], "devices": rows}
+        save_state(audit, args.out)
+        print(f"audit saved: {args.out}")
+    if args.json:
+        print(json.dumps(rows, indent=2))
 
 
 # ----------------------------------------------------------------------------
@@ -1070,9 +1241,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_plan.add_argument("--inventory", default=None, help="scan JSON (default state/scan.json)")
     p_plan.add_argument("--baseline-v6", default=None)
     p_plan.add_argument("--baseline-v7", default=None,
-                        help="v7 stable baseline (default 7.24.2 - fixed version)")
+                        help="v7 stable baseline (default 7.25.2 - current stable)")
     p_plan.add_argument("--baseline-v7-longterm", default=None,
-                        help="v7 long-term baseline (default 7.23.4 - fixed version)")
+                        help="v7 long-term baseline (default 7.24.7 - current long-term)")
     p_plan.add_argument("--user", default=None)
     p_plan.add_argument("--out", default=None, help="plan JSON path")
 
@@ -1082,12 +1253,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_patch.add_argument("--auto", action="store_true", help="approve all without prompting")
     p_patch.add_argument("--dry-run", action="store_true", help="show commands only")
 
-    p_rep = sub.add_parser("report", help="show status of the last plan")
+    p_audit = sub.add_parser("audit", parents=[common],
+                             help="read-only scan + version/security audit (never changes devices)")
+    p_audit.add_argument("--subnet", default=None, help="CIDR or range; defaults to scan.subnet")
+    p_audit.add_argument("--inventory", default=None, help="reuse an existing scan JSON instead of scanning")
+    p_audit.add_argument("--ports", default=None)
+    p_audit.add_argument("--threads", type=int, default=None)
+    p_audit.add_argument("--timeout", type=float, default=None)
+    p_audit.add_argument("--user", default=None)
+    p_audit.add_argument("--out", default=None, help="save audit JSON here (default: not saved)")
+    p_audit.add_argument("--json", action="store_true", help="also print JSON")
+
+    p_rep = sub.add_parser("report", parents=[common], help="show status of the last plan")
     p_rep.add_argument("--plan", default=None)
     p_rep.add_argument("--json", action="store_true")
 
-    p_inv = sub.add_parser("inventory", help="export pending CPEs as an Ansible inventory")
+    p_inv = sub.add_parser("inventory", parents=[common],
+                           help="export pending CPEs as an Ansible inventory")
     p_inv.add_argument("--plan", default=None)
+    p_inv.add_argument("--user", default=None)
     p_inv.add_argument("--out", default=None)
     p_inv.add_argument("--include-pass", action="store_true", help="embed ssh password in inventory")
 
@@ -1101,9 +1285,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd_plan(args, cfg)
         elif args.command == "patch":
             cmd_patch(args, cfg)
+        elif args.command == "audit":
+            cmd_audit(args, cfg)
         elif args.command == "report":
             cmd_report(args, cfg)
-
         elif args.command == "inventory":
             cmd_inventory(args, cfg)
     except (KeyboardInterrupt, EOFError):

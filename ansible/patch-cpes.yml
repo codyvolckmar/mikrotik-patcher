@@ -1,22 +1,26 @@
 ---
-# Optional Ansible route: the tool's `inventory` command emits an INI inventory
-# of the currently pending CPEs (community.routeros connection), then you can
-# drive the upgrade from Ansible instead of the built-in interactive patcher.
+# Optional Ansible route. The tool's `inventory` command emits an INI inventory
+# of pending CPEs; this playbook can check them (and optionally install).
 #
-#   cpe_patcher.py inventory --out hosts.ini --include-pass
-#   ansible-playbook -i hosts.ini ansible/patch-cpes.yml
-#
-# NOTE: community.routeros must be installed:
+#   python3 cpe_patcher.py inventory --out hosts.ini
 #   ansible-galaxy collection install community.routeros ansible.netcommon
+#   ansible-playbook -i hosts.ini ansible/patch-cpes.yml                  # check only
+#   ansible-playbook -i hosts.ini ansible/patch-cpes.yml -e patch_install=true
+#
+# NOTE: this playbook does not handle v6 exact pinning (use the main tool's
+# --update-method npk for that). It is a convenience path, not the primary one.
 
-- name: Patch MikroTik CPEs to pinned baseline
+- name: Check / patch MikroTik CPEs
   hosts: cpe_pending
   gather_facts: false
   connection: ansible.netcommon.network_cli
   vars:
+    update_channel: stable
     baselines:
-      "6": "6.49.18"
-      "7": "7.16.2"
+      "6": "6.49.23"
+      "7": "7.25.2"
+      "7_longterm": "7.24.7"
+    patch_install: false
   tasks:
     - name: Read RouterOS version
       community.routeros.command:
@@ -29,10 +33,18 @@
         msg: "Could not determine RouterOS version"
       when: "'version:' not in resource.stdout[0]"
 
-    - name: Set update channel to stable
+    - name: Set update channel
       community.routeros.command:
         commands:
-          - /system package update set channel=stable
+          - /system package update set channel={{ update_channel }}
+
+    - name: Pin v7 updater to the configured baseline
+      community.routeros.command:
+        commands:
+          - >-
+            /system package update set version={{
+            baselines['7_longterm'] if update_channel == 'long-term' else baselines['7'] }}
+      when: "'version: 7' in resource.stdout[0]"
 
     - name: Check for updates
       community.routeros.command:
@@ -46,11 +58,8 @@
       debug:
         var: check.stdout_lines
 
-    # The actual install+reboot is intentionally NOT automated here:
-    # approvals happen one-by-one in cpe_patcher.py patch; the next scan/plan
-    # cycle confirms devices have reached baseline.
-    - name: Approve and run install (uncomment only after reviewing per-device)
+    - name: Install and reboot
       community.routeros.command:
         commands:
           - /system package update install
-      when: false
+      when: patch_install | bool

@@ -1,46 +1,44 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 echo "╔════════════════════════════════════════════════════════════╗"
 echo "║   MikroTik CPE Patch Cycle - Setup                         ║"
 echo "╚════════════════════════════════════════════════════════════╝"
 echo ""
 
-# Check Python
-if ! command -v python3 &> /dev/null; then
+if ! command -v python3 >/dev/null 2>&1; then
     echo "❌ Python 3 is required but not installed."
-    echo "   Install Python 3.7+ and try again."
     exit 1
 fi
+echo "✓ Python $(python3 --version | awk '{print $2}') found"
 
-PYTHON_VERSION=$(python3 --version | awk '{print $2}')
-echo "✓ Python $PYTHON_VERSION found"
-
-# Create venv
 if [ ! -d ".venv" ]; then
     echo "📦 Creating virtual environment..."
-    python3 -m venv .venv
+    if ! python3 -m venv .venv; then
+        echo "❌ Could not create a virtual environment."
+        echo "   On Debian/Ubuntu: sudo apt install python3-venv"
+        exit 1
+    fi
 fi
 
-# Activate venv
-echo "✓ Virtual environment ready"
-
-# Install dependencies
 echo "📥 Installing dependencies..."
-.venv/bin/pip install -q -r requirements.txt 2>/dev/null || {
-    echo "⚠️  Some dependencies may not have installed cleanly, but trying anyway..."
-}
+.venv/bin/python -m pip install --upgrade pip >/dev/null
+.venv/bin/pip install -r requirements.txt
+
+if [ ! -f config.yaml ]; then
+    cp config.example.yaml config.yaml
+    echo "✓ Created config.yaml (edit subnet/baselines if needed)"
+fi
 
 echo ""
-echo "╔════════════════════════════════════════════════════════════╗"
-echo "║   ✓ Setup Complete!                                        ║"
-echo "╚════════════════════════════════════════════════════════════╝"
+echo "✓ Setup complete"
 echo ""
-echo "To start patching, run:"
+echo "Start patching:"
+echo "  .venv/bin/python patch_cycle.py"
 echo ""
-echo "  python3 patch_cycle.py"
+echo "Read-only audit of a network:"
+echo "  .venv/bin/python patch_cycle.py --subnet 192.168.1.0/24 --read-only"
 echo ""
-echo "Or to test a single device:"
-echo ""
-echo "  python3 test_patch.py"
-echo ""
+echo "Browser UI:"
+echo "  .venv/bin/python web_ui.py --open                 # localhost only"
+echo "  .venv/bin/python web_ui.py --iface eth0           # bind to LAN interface"

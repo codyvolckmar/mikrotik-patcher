@@ -1,432 +1,363 @@
 #!/usr/bin/env python3
 """
-Unified MikroTik CPE patch cycle: scan → plan → approve & patch inline (via API)
-Direct RouterOS API patching - no SSH wrapping needed
+MikroTik CPE patch cycle: scan -> plan -> approve -> patch -> confirm reboot.
+
+This is the interactive entry point.  It calls the same functions in
+cpe_patcher.py that the CLI uses, so there is only one patching code path.
+
+    python3 patch_cycle.py                 # interactive
+    python3 patch_cycle.py --subnet 10.0.0.0/24
+    python3 patch_cycle.py --subnet 10.0.0.0/24 --read-only
+    python3 patch_cycle.py --subnet 10.0.0.0/24 --yes        # approve all
 """
-import json
+from __future__ import annotations
+
+import argparse
+import datetime
+import importlib.util
 import os
 import sys
-import getpass
-import subprocess
-import time
-import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List
 
-# Import APITransport from cpe_patcher
-sys.path.insert(0, str(Path(__file__).parent))
+PROJECT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+STATE_DIR = PROJECT_ROOT / "state"
+
+
+def _reexec_into_venv() -> None:
+    """If deps are missing but setup.sh made .venv, re-run inside it."""
+    if os.environ.get("_CPE_PATCHER_REEXEC") == "1":
+        return
+    needed = ("paramiko", "routeros_api", "yaml")
+    if all(importlib.util.find_spec(m) is not None for m in needed):
+        return
+    venv_py = PROJECT_ROOT / ".venv" / "bin" / "python"
+    if venv_py.exists() and Path(sys.executable).resolve() != venv_py.resolve():
+        os.environ["_CPE_PATCHER_REEXEC"] = "1"
+        os.execv(str(venv_py), [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+_reexec_into_venv()
+
 try:
-    from cpe_patcher import APITransport
-except ImportError:
-    print("❌ Could not import APITransport from cpe_patcher.py")
+    import cpe_patcher as core
+except Exception as exc:  # pragma: no cover - startup diagnostics
+    print(f"❌ Could not import cpe_patcher.py: {exc}")
+    print("   Run: bash setup.sh")
     sys.exit(1)
 
-PROJECT_ROOT = Path(__file__).parent
-STATE_DIR = PROJECT_ROOT / "state"
-CONFIG_TEMPLATE = PROJECT_ROOT / "config.example.yaml"
 
-def load_plan() -> Dict:
-    """Load plan.json."""
-    plan_file = STATE_DIR / "plan.json"
-    if not plan_file.exists():
-        return {}
-    with open(plan_file) as f:
-        return json.load(f)
+def config_path(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    for name in ("config.yaml", "config.example.yaml"):
+        p = PROJECT_ROOT / name
+        if p.exists():
+            return str(p)
+    raise SystemExit("no config found: expected config.yaml or config.example.yaml")
 
-def save_plan(plan: Dict):
-    """Save plan.json."""
-    plan_file = STATE_DIR / "plan.json"
-    with open(plan_file, 'w') as f:
-        json.dump(plan, f, indent=2)
 
-def send_install_async(conn, timeout: int = 300):
-    """Send install command in background (non-blocking)."""
-    def _install():
-        try:
-            conn.run("/system/package/update install", timeout=timeout)
-        except:
-            pass  # Device reboots - connection drops, that's fine
+def pick_account(read_only: bool, assume_yes: bool = False) -> bool:
+    if read_only:
+        print("\n📋 READ-ONLY mode (audit only, no changes)")
+        return True
+    if assume_yes:
+        return False
+    if not sys.stdin.isatty():
+        raise SystemExit("non-interactive input: pass --read-only (audit) or --yes (patch all)")
+    print("\nAccount type:")
+    print("  1. Admin account (can patch devices)")
+    print("  2. Read-only account (audit only)")
+    choice = (input("  Choose (1 or 2, default: 1): ").strip() or "1")
+    return choice == "2"
 
-    thread = threading.Thread(target=_install, daemon=True)
-    thread.start()
 
-def security_badge(device: Dict[str, Any]) -> str:
-    """Return security status badge."""
-    version = device.get("version_num", "")
-    major = device.get("major", 0)
-    channel = device.get("channel", "unknown")
+def audit_with_plan(cfg: Dict, subnet: str, user: str, password: str) -> List[Dict[str, Any]]:
+    """Scan + version plan. Read-only: no set/install commands."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    print("\n" + "=" * 78)
+    print("PHASE 1: SCAN")
+    print("=" * 78)
 
-    if major == 7:
-        if channel == "long-term":
-            if version and version < "7.23.4":
-                return "🔴 VULNERABLE (fixes in 7.23.4)"
-        elif channel in ("stable", ""):
-            if version and version < "7.24.2":
-                return "🔴 VULNERABLE (fixes in 7.24.2)"
-    elif major == 6:
-        return "⚠️  EOL (no fix available)"
+    def progress(done: int, total: int) -> None:
+        print(f"\r  probed {done}/{total}", end="", flush=True)
 
-    return "✓ OK"
+    hosts = core.scan_subnet(subnet, cfg, on_progress=progress)
+    print()
+    scan_path = STATE_DIR / "scan.json"
+    core.save_state({"scan": {"spec": subnet, "at": datetime.datetime.now().isoformat(
+        timespec="seconds")}, "hosts": hosts}, str(scan_path))
+    print(f"✓ inventory saved: {scan_path}")
 
-def patch_device_api(device: Dict[str, Any], admin_user: str, admin_pass: str, verbose: bool = False) -> bool:
-    """Patch device using RouterOS API directly."""
-    ip = device.get("ip")
-    hostname = device.get("identity", "?")
-    baseline = device.get("baseline", "?")
-    major = device.get("major", 0)
-    channel = device.get("channel", "stable")
+    print("\n" + "=" * 78)
+    print("PHASE 2: PLAN (read-only)")
+    print("=" * 78)
+    creds = {"user": user, "password": password}
+    ts = datetime.datetime.now().isoformat(timespec="seconds")
+    entries = []
+    for host in hosts:
+        print(f"  {host['ip']} ... ", end="", flush=True)
+        entry = core.plan_one(host, creds, cfg, ts)
+        entries.append(entry)
+        print(f"{entry.get('identity', '?')}  {entry.get('version_num', '?')}  "
+              f"[{entry.get('status')}]")
 
-    print(f"  Patching {hostname} ({ip}) → {baseline}...", end="", flush=True)
+    plan = {"baselines": cfg["baselines"], "created_at": ts, "cpes": entries}
+    plan_path = STATE_DIR / "plan.json"
+    core.save_state(plan, str(plan_path))
+    print(f"✓ plan saved: {plan_path}")
+    return entries
 
-    conn = None
-    last_error = None
-    retry_count = 0
-    max_retries = 1
 
-    while retry_count <= max_retries:
-        conn = None
+def print_summary(entries: List[Dict[str, Any]]) -> None:
+    pending = [e for e in entries if e["status"] == "pending"]
+    completed = [e for e in entries if e["status"] == "completed"]
+    skipped = [e for e in entries if e["status"] == "skipped"]
+    vulnerable = [e for e in entries if e.get("security_status") == "vulnerable"]
+    eol = [e for e in entries if e.get("security_status") == "eol"]
 
-        # Connect via API (try port 8728 first - more common, then 8729 SSL)
-        for port, use_ssl in [(8728, False), (8729, True)]:
-            try:
-                if verbose:
-                    print(f"\n    Trying port {port}...", end="", flush=True)
+    print("\n" + "=" * 78)
+    print("PLAN SUMMARY")
+    print("=" * 78)
+    print(f"  Needs update:  {len(pending)}")
+    print(f"  At baseline:   {len(completed)}")
+    print(f"  Skipped:       {len(skipped)}")
+    print(f"  Vulnerable:    {len(vulnerable)}")
+    print(f"  v6 legacy:     {len(eol)}")
+    print(f"  Total:         {len(entries)}")
 
-                conn = APITransport(ip, port, admin_user, admin_pass, use_ssl=use_ssl)
-                conn.connect()
 
-                if verbose:
-                    print(" ✓")
-                break
+def patch_one(dev: Dict[str, Any], cfg: Dict, creds: Dict[str, str],
+              dry_run: bool) -> None:
+    """Connect, check/pin, install. Never raises; updates dev['status']/notes."""
+    ip = dev["ip"]
+    if dry_run:
+        print(f"  [dry-run] {dev.get('identity', ip)} ({ip}): "
+              f"{dev.get('version_num', '?')} -> {dev.get('baseline', '?')}")
+        return
 
-            except Exception as e:
-                last_error = str(e)
-                if verbose:
-                    print(f" ✗ ({e})")
-                conn = None
-                continue
-
-        if conn is not None:
-            break  # Connected successfully
-
-        # Connection failed - offer retry if it's a connection error
-        if retry_count < max_retries and ("refused" in last_error.lower() or "timeout" in last_error.lower()):
-            print(f" ⚠️  (connection refused)")
-            ans = input(f"\n    Retry? [y/n]: ").strip().lower()
-            if ans == 'y':
-                retry_count += 1
-                print(f"  Patching {hostname} ({ip}) → {baseline}...", end="", flush=True)
-                continue
-            else:
-                print(f"  ⊘ Skipped")
-                return False
-        else:
-            if verbose:
-                print(f"    Error: {last_error}")
-            print(f" ❌ (API error: {last_error[:30] if last_error else 'connection failed'})")
-            return False
-
+    conn, transport = core.open_transport(ip, dev.get("ports") or [],
+                                          creds["user"], creds["password"])
     if conn is None:
-        if verbose:
-            print(f"    Error: {last_error}")
-        print(f" ❌ (API error: {last_error[:30] if last_error else 'connection failed'})")
+        dev["status"] = "failed"
+        dev["notes"] = "cannot connect at patch time (SSH/API)"
+        print("  ❌ cannot connect")
+        return
+    try:
+        try:
+            res = core.apply_update(conn, dev, cfg)
+        except Exception as exc:
+            dev["status"] = "failed"
+            dev["notes"] = f"update check failed: {exc}"
+            print(f"  ❌ {exc}")
+            return
+
+        dev["notes"] = "; ".join(res.get("notes", []))
+        if res.get("error"):
+            dev["status"] = "failed"
+            dev["notes"] = "; ".join(x for x in (dev["notes"], res["error"]) if x)
+            print(f"  ❌ {res['error']}")
+            return
+        if not res.get("install_needed"):
+            dev["status"] = "completed"
+            dev["notes"] = "; ".join(x for x in (dev["notes"], "nothing to install") if x)
+            print("  ✓ already up to date")
+            return
+
+        dev["target_version"] = res.get("latest") or dev.get("baseline")
+        if cfg["update"].get("method") == "npk":
+            core.run_reboot(conn)
+        else:
+            core.run_install(conn)
+        dev["status"] = "rebooting"
+        dev["notes"] = f"install issued for {dev['target_version']}; rebooting"
+        print(f"  ✓ install sent -> {dev['target_version']} (rebooting)")
+    finally:
+        conn.close()
+
+
+def confirm_reboots(entries: List[Dict[str, Any]], cfg: Dict, enabled: bool = True) -> None:
+    """Wait (in parallel) until each rebooting device stops answering."""
+    rebooting = [e for e in entries if e["status"] == "rebooting"]
+    if not rebooting or not enabled:
+        return
+    timeout = int(cfg["reboot"].get("offline_timeout", 240))
+    print(f"\nWaiting for {len(rebooting)} device(s) to reboot "
+          f"(up to {timeout}s, in parallel)...")
+
+    def check(dev: Dict[str, Any]) -> bool:
+        deadline = core.time.time() + timeout
+        ports = dev.get("ports") or [22, 8728]
+        while core.time.time() < deadline:
+            if not any(core.port_open(dev["ip"], p, 2.0) for p in ports):
+                return True
+            core.time.sleep(2)
         return False
 
-    try:
-        # Set update channel (preserve per-device channel or use stable)
-        if verbose:
-            print(f"    Setting channel={channel}")
-        conn.run(f"/system/package/update set channel={channel}", timeout=30)
+    with ThreadPoolExecutor(max_workers=min(32, len(rebooting))) as ex:
+        results = list(ex.map(check, rebooting))
+    for dev, went_down in zip(rebooting, results):
+        if went_down:
+            dev["status"] = "rebooted"
+            dev["notes"] = "reboot confirmed; re-run this tool in ~10 min to verify version"
+            print(f"  ✓ {dev.get('identity', dev['ip'])} rebooted")
+        else:
+            dev["status"] = "failed"
+            dev["notes"] = "device never went offline after install"
+            print(f"  ❌ {dev.get('identity', dev['ip'])} did not go offline")
 
-        # Set version (v7 only - v6 ignores this, some old v7 devices don't support it)
-        if major >= 7:
-            if verbose:
-                print(f"    Setting version={baseline}")
-            try:
-                conn.run(f"/system/package/update set version={baseline}", timeout=30)
-            except Exception as e:
-                # Some v7 devices don't support version parameter
-                if "unknown parameter version" in str(e).lower():
-                    if verbose:
-                        print(f"    (device doesn't support version pinning, will use latest stable)")
-                else:
-                    raise
 
-        # Check for updates
-        if verbose:
-            print(f"    Checking for updates...")
-        conn.run("/system/package/update check-for-updates", timeout=120)
-        time.sleep(2)
-
-        # Install (this triggers reboot) - send in background thread and continue immediately
-        if verbose:
-            print(f"    Sending install command...")
-        send_install_async(conn)
-
-        # Don't wait - close connection and move to next device
-        try:
-            conn.close()
-        except:
-            pass
-
-        print(" ✓ (installing in background)")
-        return True
-
-    except Exception as e:
-        if verbose:
-            print(f"    Command error: {e}")
-        print(f" ⚠️  ({str(e)[:40]})")
-        try:
-            conn.close()
-        except:
-            pass
-        return True  # Still mark as sent
-
-def inline_approval_and_patch(plan: Dict, admin_user: str, admin_pass: str, verbose: bool = False) -> tuple:
-    """Walk through devices one-by-one, approve and patch inline via API."""
-    pending = [c for c in plan["cpes"] if c["status"] == "pending"]
-
+def approve_and_patch(plan: Dict, cfg: Dict, creds: Dict[str, str],
+                      assume_yes: bool, dry_run: bool, wait: bool = True) -> None:
+    entries = plan["cpes"]
+    pending = [e for e in entries if e["status"] == "pending"]
     if not pending:
-        print("\n✓ No devices pending approval.")
-        return 0, 0
+        print("\n✓ No devices need approval.")
+        return
 
-    print(f"\n{'='*140}")
-    print(f"MIKROTIK CPE PATCH CYCLE - Approve & Patch Each Device (via API)")
-    print(f"{'='*140}\n")
-    print(f"Total pending: {len(pending)} devices")
-    print(f"CVE-2026-67276 & CVE-2026-86060 targets:")
-    print(f"  • v7 stable → {plan['baselines']['v7']}")
-    print(f"  • v7 long-term → {plan['baselines']['v7_longterm']}")
-    print(f"  • v6 (EOL) → {plan['baselines']['v6']}\n")
+    print(f"\n{'=' * 78}")
+    print("PHASE 3: APPROVE & PATCH")
+    print(f"{'=' * 78}")
+    print(f"Baselines: v7 stable {plan['baselines']['v7']} | "
+          f"v7 long-term {plan['baselines']['v7_longterm']} | "
+          f"v6 legacy {plan['baselines']['v6']}")
 
-    approved_count = 0
-    skipped_count = 0
-    idx = 0
+    plan_path = STATE_DIR / "plan.json"
+    for idx, dev in enumerate(pending):
+        print(f"\n{'─' * 78}")
+        print(f"[{idx + 1}/{len(pending)}] {dev.get('identity', '?'):<30} {dev['ip']:<15}")
+        print(f"    Current:  {dev.get('version_num', '?')} ({dev.get('channel') or 'unknown'})")
+        print(f"    Baseline: {dev.get('baseline', '?')}")
+        print(f"    Security: {dev.get('security_note') or 'unknown'}")
 
-    while idx < len(pending):
-        device = pending[idx]
-        print(f"\n{'─'*140}")
-        print(f"[{idx+1}/{len(pending)}] {device.get('identity', '?'):<30} {device['ip']:<15}")
-        print(f"    Current:  {device.get('version_num', '?')} ({device.get('channel', 'unknown')})")
-        print(f"    Target:   {device.get('baseline', '?')}")
-        print(f"    Status:   {security_badge(device)}")
+        if assume_yes:
+            answer = "1"
+        else:
+            answer = input("\n  [1=approve & patch, 0=skip, a=patch all remaining, q=quit]: "
+                           ).strip().lower()
 
-        while True:
-            try:
-                ans = input("\n  [1=approve & patch, 0=skip, a=patch all, q=quit]: ").strip().lower()
+        if answer == "q":
+            print("Stopped. Progress is saved.")
+            return
+        if answer == "0":
+            dev["status"] = "skipped"
+            core.save_state(plan, str(plan_path))
+            print("  ⊘ skipped")
+            continue
+        if answer == "a":
+            rest = [e for e in entries if e["status"] == "pending"]
+            for sub in rest:
+                print(f"\n  → {sub.get('identity', sub['ip'])}")
+                patch_one(sub, cfg, creds, dry_run)
+                core.save_state(plan, str(plan_path))
+            break
+        if answer not in ("1", "y"):
+            print("  unknown input, skipping")
+            continue
 
-                if ans == 'q':
-                    print(f"\n{'='*140}")
-                    print(f"Session ended.")
-                    print(f"  Patched: {approved_count}")
-                    print(f"  Skipped: {skipped_count}")
-                    print(f"  Remaining: {len(pending) - idx}")
-                    print(f"{'='*140}\n")
-                    return approved_count, skipped_count
+        patch_one(dev, cfg, creds, dry_run)
+        core.save_state(plan, str(plan_path))
 
-                elif ans == 'a':
-                    print(f"\n⚠️  Sending updates to {len(pending) - idx} device(s)...\n")
-                    for dev in pending[idx:]:
-                        print(f"  [{idx+1}/{len(pending)}] {dev.get('identity', '?'):<30} {dev['ip']:<15}")
-                        if patch_device_api(dev, admin_user, admin_pass, verbose):
-                            approved_count += 1
-                            # Mark as rebooting
-                            dev["status"] = "rebooting"
-                        idx += 1
+    if not dry_run:
+        confirm_reboots(entries, cfg, enabled=wait)
+        core.save_state(plan, str(plan_path))
 
-                    save_plan(plan)
-                    print(f"\n{'='*140}")
-                    print(f"All updates sent - devices rebooting")
-                    print(f"  Sent: {approved_count}")
-                    print(f"{'='*140}\n")
-                    return approved_count, skipped_count
 
-                elif ans == '1' or ans == 'y':
-                    print()
-                    if patch_device_api(device, admin_user, admin_pass, verbose):
-                        approved_count += 1
-                        device["status"] = "rebooting"
-                        save_plan(plan)
-                    idx += 1
-                    break
+def final_report(plan: Dict, dry_run: bool) -> None:
+    entries = plan["cpes"]
+    counts: Dict[str, int] = {}
+    for e in entries:
+        counts[e["status"]] = counts.get(e["status"], 0) + 1
+    print("\n" + "=" * 78)
+    print("FINAL REPORT")
+    print("=" * 78)
+    core.render_table(entries)
+    for status in ("completed", "rebooted", "rebooting", "failed", "skipped", "pending"):
+        if counts.get(status):
+            print(f"  {status:<12} {counts[status]}")
+    if dry_run:
+        print("\nDry run only - nothing was changed.")
+    else:
+        print("\nNext step: re-run this tool in ~10 minutes to verify versions.")
+        print("Devices already at baseline show as 'completed'.")
 
-                elif ans == '0' or ans == 'n':
-                    device["status"] = "skipped"
-                    save_plan(plan)
-                    skipped_count += 1
-                    print(f"  ⊘ Skipped")
-                    idx += 1
-                    break
 
-                else:
-                    print("  Invalid input. Try again.")
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Scan, plan and patch MikroTik CPEs")
+    ap.add_argument("--subnet", help="CIDR or IP range (otherwise prompt/config)")
+    ap.add_argument("--user", help="RouterOS username (otherwise prompt/config)")
+    ap.add_argument("--config", help="YAML config (default: config.yaml, else config.example.yaml)")
+    ap.add_argument("--read-only", action="store_true", help="audit only; never changes devices")
+    ap.add_argument("--yes", action="store_true", help="approve every pending device without prompting")
+    ap.add_argument("--dry-run", action="store_true", help="show what would be done, change nothing")
+    ap.add_argument("--no-wait", action="store_true", help="do not wait for devices to reboot")
+    args = ap.parse_args()
 
-            except (EOFError, KeyboardInterrupt):
-                print(f"\n\n{'='*140}")
-                print(f"Interrupted.")
-                print(f"  Patched: {approved_count}")
-                print(f"  Skipped: {skipped_count}")
-                print(f"  Remaining: {len(pending) - idx}")
-                print(f"{'='*140}\n")
-                return approved_count, skipped_count
+    cfg = core.load_config(config_path(args.config))
 
-    return approved_count, skipped_count
+    print("\n" + "=" * 78)
+    print("MIKROTIK CPE PATCH CYCLE")
+    print("=" * 78)
+    print("Scan → Plan → Approve → Patch → Confirm reboot")
 
-def main(verbose: bool = False):
-    print(f"\n{'='*80}")
-    print(f"MIKROTIK CPE PATCH CYCLE (API Direct)")
-    print(f"{'='*80}")
-    print(f"Scan → Plan → Approve & Patch (via RouterOS API)\n")
-
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Get network range
-    print("Network Configuration:")
-    subnet = input("  Enter subnet/IP range (e.g., 192.168.1.0/24): ").strip()
+    subnet = args.subnet or cfg["scan"].get("subnet")
+    if not subnet:
+        if not sys.stdin.isatty():
+            raise SystemExit("subnet required: pass --subnet or set scan.subnet")
+        subnet = input("\n  Enter subnet/IP range (e.g. 192.168.1.0/24): ").strip()
     if not subnet:
         print("❌ Subnet is required")
-        sys.exit(1)
+        return 1
 
-    # Get account type
-    print("\nAccount Type:")
-    print("  1. Admin account (can patch devices)")
-    print("  2. Read-only account (audit only, no patching)")
-    acc_type = input("  Choose (1 or 2, default: 1): ").strip() or "1"
+    read_only = pick_account(args.read_only, assume_yes=args.yes)
+    user = args.user or cfg["credentials"].get("username")
+    if not user:
+        if not sys.stdin.isatty():
+            raise SystemExit("username required: pass --user or set credentials.username")
+        user = input("  Username: ").strip()
+    if not user:
+        print("❌ Username is required")
+        return 1
+    # Resolve password from env or getpass prompt.
+    args.user = user
+    creds = core.resolve_credentials(cfg, args)
 
-    if acc_type == "2":
-        print("\n📋 Running in READ-ONLY mode (audit only)")
-        admin_user = input("  Read-only username: ").strip()
-        admin_pass = getpass.getpass("  Read-only password: ")
-        is_readonly = True
-    else:
-        print("\n🔧 Running in PATCH mode (will update devices)")
-        admin_user = input("  Admin username: ").strip()
-        admin_pass = getpass.getpass("  Admin password: ")
-        is_readonly = False
+    try:
+        entries = audit_with_plan(cfg, subnet, creds["user"], creds["password"])
+    except KeyboardInterrupt:
+        print("\ninterrupted - nothing was changed")
+        return 130
 
-    if not admin_user or not admin_pass:
-        print("❌ Username and password are required")
-        sys.exit(1)
+    core.render_table(entries)
+    print_summary(entries)
 
-    if not admin_pass:
-        print("❌ Password required.")
-        sys.exit(1)
+    if read_only:
+        print("\n📋 READ-ONLY: no changes made.")
+        return 0
 
-    venv_python = PROJECT_ROOT / ".venv" / "bin" / "python"
-    if not venv_python.exists():
-        print("❌ Virtual environment not found.")
-        sys.exit(1)
+    if not any(e["status"] == "pending" for e in entries):
+        print("\n✓ Nothing to patch.")
+        return 0
 
-    # 1. SCAN
-    print("\n" + "="*80)
-    print("PHASE 1: SCAN")
-    print("="*80)
-    scan_cmd = [
-        str(venv_python), "cpe_patcher.py", "scan",
-        "--config", str(CONFIG_TEMPLATE),
-        "--subnet", subnet
-    ]
-    print(f"→ Discovering MikroTik devices in {subnet}...")
-    result = subprocess.run(
-        scan_cmd,
-        capture_output=True,
-        text=True,
-        cwd=str(PROJECT_ROOT)
-    )
-    if result.returncode != 0:
-        print(f"❌ Scan failed: {result.stderr or result.stdout}")
-        sys.exit(1)
-    lines = result.stdout.strip().split('\n')
-    found_count = sum(1 for line in lines if 'ports=' in line)
-    print(f"✓ Found {found_count} devices")
+    plan = core.load_state(str(STATE_DIR / "plan.json"))
+    if args.dry_run:
+        print("\nDRY RUN - no commands will be sent.")
+        for e in plan["cpes"]:
+            if e["status"] == "pending":
+                print(f"  {e.get('identity', e['ip'])}: {e.get('version_num')} -> {e.get('baseline')}")
+        return 0
 
-    # 2. PLAN
-    print("\n" + "="*80)
-    print("PHASE 2: PLAN")
-    print("="*80)
-    plan_cmd = [
-        str(venv_python), "cpe_patcher.py", "plan",
-        "--config", str(CONFIG_TEMPLATE),
-        "--user", admin_user,
-        "--baseline-v6", "6.49.21",
-        "--baseline-v7", "7.24.2",
-        "--baseline-v7-longterm", "7.23.4"
-    ]
-    print("→ Reading device versions...")
-    env = os.environ.copy()
-    env["MIKROTIK_PASSWORD"] = admin_pass
+    approve_and_patch(plan, cfg, creds, args.yes, args.dry_run, wait=not args.no_wait)
+    final_report(plan, args.dry_run)
+    return 0
 
-    result = subprocess.run(
-        plan_cmd,
-        capture_output=True,
-        text=True,
-        cwd=str(PROJECT_ROOT),
-        env=env
-    )
-    if result.returncode != 0:
-        print(f"⚠️  Plan had issues: {result.stderr or result.stdout}")
-    else:
-        for line in result.stdout.split('\n'):
-            if 'plan saved:' in line:
-                print(f"✓ {line.strip()}")
-
-    # 3. LOAD & SHOW SUMMARY
-    plan = load_plan()
-    if not plan.get("cpes"):
-        print("❌ No devices found.")
-        sys.exit(1)
-
-    pending = [c for c in plan["cpes"] if c["status"] == "pending"]
-    completed = [c for c in plan["cpes"] if c["status"] == "completed"]
-    skipped = [c for c in plan["cpes"] if c["status"] == "skipped"]
-
-    print(f"\n{'='*80}")
-    print(f"PLAN SUMMARY")
-    print(f"{'='*80}")
-    print(f"  Pending: {len(pending)}")
-    print(f"  Completed: {len(completed)}")
-    print(f"  Skipped: {len(skipped)}")
-    print(f"  Total: {len(plan['cpes'])}")
-
-    if is_readonly:
-        print("\n📋 READ-ONLY MODE: Showing devices that need patching (no changes made)")
-        if not pending:
-            print("✓ No devices need patching!")
-        return
-
-    if not pending:
-        print("\n✓ No devices need patching!")
-        return
-
-    # 4. INLINE APPROVAL & PATCHING (via API)
-    print("\n" + "="*80)
-    print("PHASE 3: APPROVE & PATCH (via API)")
-    print("="*80)
-
-    approved, skipped = inline_approval_and_patch(plan, admin_user, admin_pass, verbose)
-
-    # 5. FINAL REPORT
-    print("\n" + "="*80)
-    print("FINAL REPORT")
-    print("="*80)
-
-    plan = load_plan()
-    rebooting = [c for c in plan["cpes"] if c["status"] in ("rebooting", "patching")]
-    skipped_cpes = [c for c in plan["cpes"] if c["status"] == "skipped"]
-    pending_now = [c for c in plan["cpes"] if c["status"] == "pending"]
-
-    print(f"  Sent to reboot: {len(rebooting)}")
-    print(f"  Skipped: {len(skipped_cpes)}")
-    print(f"  Still pending: {len(pending_now)}")
-    print(f"  Completed/at baseline: {len([c for c in plan['cpes'] if c['status'] == 'completed'])}")
-
-    print(f"\n{'='*80}")
-    print(f"✓ Cycle complete!")
-    print(f"{'='*80}\n")
-    print(f"Next steps:")
-    print(f"  1. Devices are rebooting now")
-    print(f"  2. Wait 5-10 minutes, then run this script again to verify they're at baseline\n")
 
 if __name__ == "__main__":
-    verbose = "--verbose" in sys.argv or "-v" in sys.argv
-    main(verbose=verbose)
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        print("\ninterrupted - state saved in state/")
+        sys.exit(130)

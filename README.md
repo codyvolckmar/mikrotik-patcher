@@ -1,79 +1,243 @@
 # MikroTik CPE Patch Cycle
 
-**See `README_SHARED.md` for complete setup and usage instructions.**
+Scan, audit and patch a fleet of MikroTik RouterOS CPEs, with a human approving
+each device before anything changes.
 
----
+The tool has one patching code path (`cpe_patcher.py`). The interactive wizard
+(`patch_cycle.py`), the local web UI (`web_ui.py`) and the CLI are thin front
+ends over it.
 
-## Quick Links
+- **Audit first** — read versions and security posture without changing anything.
+- **Approve per device** — `1` patch, `0` skip, `a` patch the rest, `q` quit.
+- **Verify by re-running** — devices that reached baseline show as `completed`.
 
-- **Setup Guide**: See `README_SHARED.md`
-- **Interactive Patch Cycle**: `python3 patch_cycle.py`
-- **Single Device Test**: `python3 test_patch.py`
-- **Winbox-Only Scanner**: `python3 winbox_only.py`
-
-## Core Library
-
-This package provides `cpe_patcher.py`, a lightweight library for scanning and managing MikroTik RouterOS devices:
-
-- **scan** — Discover devices on a network (port scanning, SSH banners)
-- **plan** — Read device versions, compute baseline gaps
-- **patch** — Apply updates via RouterOS API
-- **report** — Status table or JSON output
-- **inventory** — Export for Ansible
-
-The library requires explicit credentials — no hardcoded defaults.
-
-## For Users
-
-Use **`patch_cycle.py`** for interactive patching with step-by-step approvals:
+## Quick start
 
 ```bash
-bash setup.sh          # One-time setup
-python3 patch_cycle.py # Start patching
+bash setup.sh                 # creates .venv + config.yaml
 ```
 
-The wizard prompts for:
-- Network range to scan
-- Account type (Admin or Read-only)
-- Username and password
+Audit the network (no changes):
 
-## For Developers
-
-The `cpe_patcher.py` library is generic and reusable:
-
-```python
-from cpe_patcher import APITransport
-
-conn = APITransport("192.168.1.1", 8728, "admin", "password", use_ssl=False)
-conn.connect()
-conn.run("/system/package/update check-for-updates", timeout=120)
-conn.close()
+```bash
+.venv/bin/python patch_cycle.py --subnet 192.168.1.0/24 --read-only
 ```
 
-See `cpe_patcher.py` docstring for command syntax.
+Pilot one device:
 
-## Target Versions
+```bash
+.venv/bin/python test_patch.py --ip 192.168.1.10 --user admin
+# add --install when you are ready to change that one device
+```
 
-- **RouterOS 7.24.2** — Stable branch (fixes CVE-2026-67276, CVE-2026-86060)
-- **RouterOS 7.23.4** — Long-term branch (fixes CVE-2026-67276, CVE-2026-86060)
-- **RouterOS 6.49.21** — EOL v6 (no security fixes available)
+Run the cycle:
+
+```bash
+.venv/bin/python patch_cycle.py --subnet 192.168.1.0/24
+```
+
+Then wait ~10 minutes and run the read-only audit again to confirm versions.
+
+`python3 patch_cycle.py` also works after setup: the script re-executes itself
+inside `.venv` if the dependencies are not available in the current interpreter.
+
+## Web UI
+
+If you prefer a browser:
+
+```bash
+.venv/bin/python web_ui.py --open          # localhost only
+.venv/bin/python web_ui.py --iface eth0    # bind to a LAN interface
+```
+
+It serves a single-page UI on port 8765 (`http://127.0.0.1:8765/` by default,
+or the interface address with `--iface`):
+
+1. Enter the network, username and password, then **Scan & audit**.
+2. Review status and current/baseline version.
+3. Click a summary chip — **need update**, **vulnerable**, **v6 legacy**,
+   **at baseline**, **skipped** or **failed** — to filter the table. Click the
+   active chip again (or **total**) to show everything.
+4. Tick devices (or **Select pending**) and press **Patch selected**.
+5. Watch progress and the activity log; results are saved to `state/plan.json`.
+
+The last plan is reloaded after a restart (the activity log shows
+`Loaded N device(s)`). Credentials are not persisted, so after a restart use
+**Unlock patching** to enter them without rescanning.
+
+Starting a new audit replaces the current results. The browser asks for
+confirmation, and the previous plan is copied to `state/plan.previous.json`.
+
+The server binds to `127.0.0.1` by default and is a single-user local tool.
+There is no login, but every API request needs a random per-start token embedded
+in the page. That token stops cross-site request forgery, **not** another user on
+the same LAN. Binding to a LAN interface makes the patcher reachable by anyone
+who can connect to that port; restrict it with a firewall/VPN, or use an SSH
+tunnel (`ssh -L 8765:127.0.0.1:8765 user@host`). A non-loopback `--host` also
+requires `--allow-remote`. Credentials live in server memory only;
+**Clear results** or restarting forgets them.
+
+## Recommended sequence for a maintenance window
+
+1. **Audit** with a read-only RouterOS account. Review the **need update** and
+   **v6 legacy** filters and the list of unreachable/Winbox-only devices.
+2. **Dry run** the wizard (`--dry-run`) to see each current → target pair.
+3. **Pilot** one low-risk CPE with `test_patch.py --install`.
+4. **Patch** the fleet with the wizard (or `--yes` only if you really mean it).
+5. **Verify** with another read-only audit. Rebooted CPEs sometimes change IP;
+   scan the management range that is stable.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `web_ui.py` | Local browser UI for scan/audit/approve/patch |
+| `patch_cycle.py` | Interactive scan → plan → approve → patch → reboot check |
+| `test_patch.py --ip IP` | Inspect one device; `--install` to patch it |
+| `cpe_patcher.py audit --subnet CIDR` | Read-only scan + version report |
+| `cpe_patcher.py scan --subnet CIDR` | Discover devices, write `state/scan.json` |
+| `cpe_patcher.py plan --user NAME` | Read versions, compute gaps, write `state/plan.json` |
+| `cpe_patcher.py patch --user NAME` | Approve/patch from an existing plan |
+| `cpe_patcher.py report` | Show the last plan |
+| `cpe_patcher.py inventory --out hosts.ini` | Export pending devices for Ansible |
+| `winbox_only.py` | List devices with Winbox but no SSH/API |
+
+Run the CLI examples below with `.venv/bin/python` (or activate the venv first).
+
+Useful flags:
+
+```bash
+python3 patch_cycle.py --subnet 10.0.0.0/24 --read-only   # audit only
+python3 patch_cycle.py --subnet 10.0.0.0/24 --dry-run    # show targets, no changes
+python3 patch_cycle.py --subnet 10.0.0.0/24 --yes        # approve all (careful)
+python3 patch_cycle.py --no-wait                         # don't wait for reboots
+python3 cpe_patcher.py audit --subnet 10.0.0.0/24 --json --out state/audit.json
+.venv/bin/python web_ui.py --open                         # browser UI
+```
+
+Credentials come from `--user` + the `MIKROTIK_PASSWORD` environment variable, or
+an interactive password prompt. They are never written to config or state files.
+
+## Baselines
+
+Defaults live in `cpe_patcher.py` and `config.example.yaml`:
+
+| Branch | Default baseline |
+| --- | --- |
+| RouterOS 7 stable | `7.25.2` |
+| RouterOS 7 long-term | `7.24.7` |
+| RouterOS 6 (legacy) | `6.49.23` |
+
+Baselines are a **planning policy**: `scan`/`plan` use them to decide which
+devices are candidates. Actual patching follows the channel the device is
+already on — it runs `check-for-updates` and installs whatever that channel
+offers. `update.preserve_channel: true` is the default.
+
+Set `update.pin_baseline: true` only if you deliberately want to force
+`baselines.v7`/`v7_longterm` (v7 only). v6 has no version pin in the updater; use
+`update.method: npk` if you need an exact v6 package (requires SSH/SFTP).
+
+Checked against MikroTik's upgrade endpoints on 2026-12-09. To check again:
+
+```bash
+curl https://upgrade.mikrotik.com/routeros/NEWESTa7.stable
+curl https://upgrade.mikrotik.com/routeros/NEWESTa7.long-term
+curl https://upgrade.mikrotik.com/routeros/NEWESTa6.stable
+```
+
+**Check these numbers before a fleet run.** They are configuration, not eternal
+truths.
+
+The **vulnerable** / **v6 legacy** summary filters use the configured CVE fix
+thresholds and RouterOS major. They are not a live vulnerability scan.
+
+## Configuration
+
+`setup.sh` copies `config.example.yaml` to `config.yaml`. The wizard prefers
+`config.yaml` and falls back to `config.example.yaml`.
+
+```yaml
+scan:
+  subnet: 192.168.1.0/24
+  ports: [22, 8291, 8728, 8729]
+  threads: 128
+  timeout: 0.7
+
+update:
+  method: auto          # auto = built-in updater; npk = SFTP upload (exact pin, SSH only)
+  preserve_channel: true   # keep stable/long-term/testing and install its latest
+  pin_baseline: false      # true = force the baseline versions instead
+  channel: stable          # only when preserve_channel is false or channel is unknown
+
+reboot:
+  offline_timeout: 240
+```
+
+`state/` holds `scan.json` and `plan.json`; it is git-ignored. Delete it to start
+fresh.
+
+## Troubleshooting
+
+**No devices found**
+- Confirm the scan range and that you are scanning the management network.
+- Ports 8728/8729 may be disabled; SSH 22 or Winbox 8291 should still show up.
+
+**`auth-failed` / `no transport`**
+- Wrong credentials, or the device only exposes Winbox. Run `winbox_only.py`.
+- Enable SSH or the API on the device, or patch it manually via Winbox.
+
+**`version pin not supported`**
+- Some early v7 builds ignore `set version=`. The device still updates to the
+  latest release on its channel, which includes the security fix.
+
+**Device did not go offline**
+- The install may not have been accepted. Log in and check
+  `/system package update print` and `/log print`.
+- Reboot detection uses the ports recorded during the scan.
+
+**Device rebooted but still shows the old version**
+- Re-run the audit after 10 minutes. If it still shows old, check the updater
+  state on the device; the mirror may not have the package yet.
+
+## Security notes
+
+- Prefer a **read-only account** for audits; patching requires a
+  **write/full** account.
+- Prefer **SSH (22) or API-SSL (8729)** over plaintext API (8728).
+- SSH host keys are accepted on first use (`AutoAddPolicy`) and API-SSL accepts
+  RouterOS's self-signed certificate. This tool is built for trusted management
+  networks, not the public internet.
+- `inventory --include-pass` writes a plaintext password. It warns, and sets
+  file mode `0600`, but delete the file after use.
+- The web UI is localhost-only by default. `--iface eth0` intentionally exposes
+  it on that LAN interface. Its token stops cross-site request forgery, not
+  another user on the LAN, so restrict access with a firewall/VPN or an SSH
+  tunnel. Never bind it to a public interface.
+- `test_patch.py` no longer contains a hard-coded CPE; always pass `--ip`.
+
+## Development
+
+```bash
+python3 -m py_compile cpe_patcher.py patch_cycle.py test_patch.py winbox_only.py
+python3 -m unittest discover -s tests -v
+```
+
+The tests are offline and use a fake transport; no RouterOS device required.
 
 ## Files
 
 ```
-patch_cycle.py       Interactive wizard (start here)
-test_patch.py        Single-device test
-winbox_only.py       Scanner for Winbox-only devices
-cpe_patcher.py       Core library
-requirements.txt     Python dependencies
-config.example.yaml  Configuration template (optional)
-README_SHARED.md     Complete documentation
-setup.sh             Setup script
-.gitignore           Git ignore rules
+patch_cycle.py       Interactive wizard (terminal)
+web_ui.py            Local browser UI (scan/audit/approve/patch)
+test_patch.py        One-device audit / optional patch
+winbox_only.py       Devices with no remote login path
+cpe_patcher.py       Core library + CLI (scan/audit/plan/patch/report/inventory)
+config.example.yaml  Configuration template (setup.sh copies to config.yaml)
+setup.sh             Creates .venv, installs deps, creates config.yaml
+ansible/             Optional Ansible check/patch playbook
+tests/               Offline regression tests
 ```
 
-## No Hardcoded Credentials
+## License
 
-- Username must be provided via `--user` flag or interactively
-- Password is read from `MIKROTIK_PASSWORD` env var or prompt
-- **Credentials are never stored** in config or memory after exit
+No LICENSE file is included in this repository. Add one before redistributing.

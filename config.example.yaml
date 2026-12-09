@@ -6,16 +6,17 @@ credentials:
   password_env: MIKROTIK_PASSWORD  # read the password from this env var at runtime
                                    # (fallback: interactive getpass prompt)
 
+# Re-check these versions against MikroTik release notes before each cycle.
 baselines:
-  v6: 6.49.18                    # <= what every RouterOS 6 CPE will be pinned to (EOL - final v6)
-  v7: 7.24.2                     # v7 STABLE baseline - SECURITY FIXED (stable <= 7.24.1 is vulnerable)
-  v7_longterm: 7.23.4            # v7 LONG-TERM baseline - SECURITY FIXED (long-term <= 7.23.3 is vulnerable)
+  v6: 6.49.23                    # current v6 legacy release
+  v7: 7.25.2                     # current v7 STABLE baseline (contains the 7.24.2 security fix)
+  v7_longterm: 7.24.7            # current v7 LONG-TERM baseline (contains the 7.23.4 security fix)
 
-# OS security posture (used by 'versions' audit + 'plan' to flag vulnerable devices)
+# OS security posture (used by the read-only 'audit' command and 'plan')
 security:
   v7_stable_fixed: 7.24.2        # first stable release with the fix
   v7_longterm_fixed: 7.23.4      # first long-term release with the fix
-  # v6 has no fix: it is EOL at 6.49.18 and is always flagged as EOL
+  # v6 is legacy: 6.49.23 is the latest release and is always flagged as legacy
 
 scan:
   subnet:                          # Network to scan (e.g., 192.168.1.0/24). See patch_cycle.py for interactive mode.
@@ -26,7 +27,9 @@ scan:
 update:
   method: auto                   # auto = built-in /system package update
                                  # npk  = download official .npk + SFTP upload (exact pin on v6)
-  channel: stable
+  preserve_channel: true         # keep each device's existing channel and install its latest
+  pin_baseline: false            # true = force baselines.v7 / v7_longterm instead
+  channel: stable                # only used if preserve_channel is false, or channel is unknown
   check_timeout: 240             # seconds allowed for check-for-updates
   npk_cache: ./npk-cache
 
