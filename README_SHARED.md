@@ -3,6 +3,10 @@
 The full documentation now lives in **[README.md](README.md)**. This page is the
 short checklist to keep beside you during a maintenance window.
 
+Service install:
+   `curl -fsSL https://raw.githubusercontent.com/codyvolckmar/mikrotik-patcher/main/install.sh | sudo bash -s -- --iface eth0`
+
+Manual setup:
 1. `bash setup.sh`
 2. Audit: `.venv/bin/python patch_cycle.py --subnet <cidr> --read-only`
    — or use the browser UI: `.venv/bin/python web_ui.py --open`

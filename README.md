@@ -11,7 +11,53 @@ ends over it.
 - **Approve per device** — `1` patch, `0` skip, `a` patch the rest, `q` quit.
 - **Verify by re-running** — devices that reached baseline show as `completed`.
 
-## Quick start
+## Install as a service (Linux/systemd)
+
+One line, localhost-only:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codyvolckmar/mikrotik-patcher/main/install.sh | sudo bash
+```
+
+To bind the web UI to a LAN interface:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codyvolckmar/mikrotik-patcher/main/install.sh \
+  | sudo bash -s -- --iface eth0
+```
+
+The installer:
+
+- Clones/updates the repo in `/opt/mikrotik-patcher`
+- Creates a locked `mikrotik-patcher` system user
+- Builds `.venv`, installs requirements, and creates `config.yaml`
+- Installs and enables a hardened `mikrotik-patcher.service`
+- Starts the web UI on port `8765`
+
+Manage it with:
+
+```bash
+systemctl status mikrotik-patcher
+journalctl -u mikrotik-patcher -f
+systemctl restart mikrotik-patcher
+```
+
+Edit `/opt/mikrotik-patcher/config.yaml` for baselines/subnet. Re-run the same
+one-line installer to update. Options: `--host`, `--iface`, `--port`, `--dir`,
+`--branch`, `--no-start`.
+
+Uninstall:
+
+```bash
+curl -fsSL .../install.sh | sudo bash -s -- --uninstall
+# add --purge to also remove /opt/mikrotik-patcher and the service user
+```
+
+The service binds to `127.0.0.1` by default. `--iface eth0` exposes it on that
+LAN interface; it has no login, and its token only prevents cross-site requests.
+Firewall it to trusted management hosts.
+
+## Quick start (manual / development)
 
 ```bash
 bash setup.sh                 # creates .venv + config.yaml
@@ -229,6 +275,8 @@ The tests are offline and use a fake transport; no RouterOS device required.
 ```
 patch_cycle.py       Interactive wizard (terminal)
 web_ui.py            Local browser UI (scan/audit/approve/patch)
+install.sh           One-line installer / updater + systemd service
+deploy/              systemd unit template
 test_patch.py        One-device audit / optional patch
 winbox_only.py       Devices with no remote login path
 cpe_patcher.py       Core library + CLI (scan/audit/plan/patch/report/inventory)
