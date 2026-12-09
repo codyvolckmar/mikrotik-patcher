@@ -879,11 +879,11 @@ INDEX_HTML = r"""<!doctype html>
         <thead>
           <tr>
             <th class="check"></th><th>Status</th><th>Device</th><th>IP</th>
-            <th>Current</th><th>Baseline</th><th>RouterBOARD</th><th>Notes</th>
+            <th>Current</th><th>Baseline</th><th>RouterBOARD</th>
           </tr>
         </thead>
         <tbody id="rows">
-          <tr><td colspan="8" class="empty">No devices yet. Enter a network
+          <tr><td colspan="7" class="empty">No devices yet. Enter a network
             and run an audit.</td></tr>
         </tbody>
       </table>
@@ -1012,7 +1012,6 @@ function row(cpe) {
     <td class="mono">${esc(cpe.version_num || cpe.version || "?")}</td>
     <td class="mono">${esc(cpe.baseline || "-")}</td>
     <td class="mono">${esc(fw)}${fwBit}</td>
-    <td class="notes">${esc(cpe.notes || "")}</td>
   </tr>`;
 }
 
@@ -1060,7 +1059,7 @@ function render() {
     : "";
   $("rows").innerHTML = visible.length
     ? visible.map(row).join("")
-    : `<tr><td colspan="8" class="empty">${cpes.length
+    : `<tr><td colspan="7" class="empty">${cpes.length
         ? "No devices match this filter."
         : "No devices yet. Enter a network and run an audit."}</td></tr>`;
 
