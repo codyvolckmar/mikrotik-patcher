@@ -851,7 +851,7 @@ let activeFilter = "all";
 const FILTER_LABELS = {
   all: "all devices", pending: "need update", vulnerable: "vulnerable",
   eol: "v6 legacy", completed: "at baseline", skipped: "skipped",
-  failed: "failed"
+  failed: "failed", verify: "awaiting verify"
 };
 let pollTimer = null;
 let toastTimer = null;
@@ -906,6 +906,8 @@ function filteredCpes(cpes) {
     case "completed": return cpes.filter((c) => c.status === "completed");
     case "skipped": return cpes.filter((c) => c.status === "skipped");
     case "failed": return cpes.filter((c) => c.status === "failed");
+    case "verify": return cpes.filter((c) =>
+      ["sent", "rebooting", "rebooted"].includes(c.status));
     default: return cpes;
   }
 }
@@ -948,6 +950,8 @@ function render() {
   }
 
   const count = (fn) => cpes.filter(fn).length;
+  const awaiting = count((c) =>
+    ["sent", "rebooting", "rebooted"].includes(c.status));
   $("chips").innerHTML = [
     chip("total", cpes.length, "", "all"),
     chip("need update", pending.length, pending.length ? "warm" : "", "pending"),
@@ -956,6 +960,7 @@ function render() {
          "vulnerable"),
     chip("v6 legacy", count((c) => c.security_status === "eol"),
          count((c) => c.security_status === "eol") ? "warm" : "", "eol"),
+    chip("awaiting verify", awaiting, awaiting ? "warm" : "", "verify"),
     chip("at baseline", count((c) => c.status === "completed"), "good", "completed"),
     chip("skipped", count((c) => c.status === "skipped"), "", "skipped"),
     chip("failed", count((c) => c.status === "failed"),

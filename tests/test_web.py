@@ -87,6 +87,7 @@ class TestWebUI(unittest.TestCase):
         self.assertIn("data-filter", body)
         self.assertIn("filteredCpes", body)
         self.assertIn("Unlock patching", body)
+        self.assertIn("awaiting verify", body)
 
     def test_2_api_requires_token(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
