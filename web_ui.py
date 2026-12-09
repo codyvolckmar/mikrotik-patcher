@@ -881,6 +881,11 @@ async function api(path, options = {}) {
   });
   let data = {};
   try { data = await res.json(); } catch (_) {}
+  if (res.status === 403) {
+    const err = new Error("Session expired after a service restart \u2014 reload this page.");
+    err.status = 403;
+    throw err;
+  }
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
   return data;
 }
@@ -1027,8 +1032,20 @@ function render() {
 async function refresh() {
   try {
     state = await api("/api/state");
+    sessionStorage.removeItem("cpe_token_expired");
     render();
   } catch (err) {
+    if (err.status === 403) {
+      // The per-run token changes when the service restarts. Reload once to
+      // pick up the new one; if it still fails, stop instead of looping.
+      if (!sessionStorage.getItem("cpe_token_expired")) {
+        sessionStorage.setItem("cpe_token_expired", "1");
+        location.reload();
+        return;
+      }
+      toast("Session token is invalid. Hard-reload this page (Ctrl+Shift+R).", true);
+      return;
+    }
     toast(err.message, true);
   }
 }
