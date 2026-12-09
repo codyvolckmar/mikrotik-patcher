@@ -168,9 +168,11 @@ an interactive password prompt. They are never written to config or state files.
 
 ## Baselines
 
-Defaults live in `cpe_patcher.py` and `config.example.yaml`:
+Defaults live in `cpe_patcher.py` and `config.example.yaml`. They are
+**refreshed automatically** from MikroTik's upgrade feeds and cached for six
+hours in `state/versions.json`; the values below are the offline fallback.
 
-| Branch | Default baseline |
+| Branch | Fallback baseline |
 | --- | --- |
 | RouterOS 7 stable | `7.25.3` |
 | RouterOS 7 long-term | `7.24.8` |
@@ -185,13 +187,11 @@ Set `update.pin_baseline: true` only if you deliberately want to force
 `baselines.v7`/`v7_longterm` (v7 only). v6 has no version pin in the updater; use
 `update.method: npk` if you need an exact v6 package (requires SSH/SFTP).
 
-Checked against MikroTik's upgrade endpoints on 2026-12-09. To check again:
-
-```bash
-curl https://upgrade.mikrotik.com/routeros/NEWESTa7.stable
-curl https://upgrade.mikrotik.com/routeros/NEWESTa7.long-term
-curl https://upgrade.mikrotik.com/routeros/NEWESTa6.stable
-```
+Patching still follows each device's own channel, so a stale baseline never
+pins a device to an old release. Set `baselines.auto_refresh: false` to keep the
+configured versions fixed; `baselines.cache_ttl` controls how often the feeds
+are checked (default 21600 seconds). With no internet access the tool uses the
+cached values, then the configured fallbacks.
 
 **Check these numbers before a fleet run.** They are configuration, not eternal
 truths.

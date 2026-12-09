@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import copy
 import datetime
 import getpass
 import ipaddress
@@ -163,7 +164,8 @@ def ssh_banner(ip: str, timeout: float) -> Optional[str]:
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "credentials": {"username": None, "password_env": "MIKROTIK_PASSWORD"},
-    "baselines": {"v6": DEFAULT_V6, "v7": DEFAULT_V7, "v7_longterm": DEFAULT_V7_LT},
+    "baselines": {"v6": DEFAULT_V6, "v7": DEFAULT_V7, "v7_longterm": DEFAULT_V7_LT,
+                  "auto_refresh": True, "cache_ttl": 6 * 60 * 60},
     "security": {"v7_stable_fixed": DEFAULT_V7_FIX,
                  "v7_longterm_fixed": DEFAULT_V7_LT_FIX},
     "scan": {"subnet": None, "ports": DEFAULT_PORTS, "threads": 128, "timeout": 0.7},
@@ -181,7 +183,8 @@ def merge_dict(base: Dict, override: Dict) -> Dict:
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = merge_dict(out[k], v)
         else:
-            out[k] = v
+            # Copy nested containers so callers cannot mutate DEFAULT_CONFIG.
+            out[k] = copy.deepcopy(v)
     return out
 
 
@@ -564,7 +567,8 @@ def security_status(version: str, channel: str, cfg: Dict) -> Tuple[str, str]:
     m = re.search(r"([0-9]+)", version or "")
     major = int(m.group(1)) if m else 0
     if major == 6:
-        return "eol", "v6 is legacy - 6.49.24 is the latest release; plan a v7 migration"
+        latest_v6 = cfg["baselines"].get("v6") or DEFAULT_V6
+        return "eol", f"v6 is legacy - {latest_v6} is the latest release; plan a v7 migration"
     if major == 7:
         ch = (channel or "").lower()
         is_lt = "long" in ch
@@ -589,7 +593,100 @@ def baseline_for(major: int, channel: str, cfg: Dict) -> Optional[str]:
     return None
 
 
+UPGRADE_FEEDS = {
+    "v6": "https://upgrade.mikrotik.com/routeros/NEWESTa6.stable",
+    "v7": "https://upgrade.mikrotik.com/routeros/NEWESTa7.stable",
+    "v7_longterm": "https://upgrade.mikrotik.com/routeros/NEWESTa7.long-term",
+}
+
+
+def parse_upgrade_feed(text: str) -> Optional[str]:
+    """Parse ``7.25.3 1796645366`` from MikroTik's upgrade feed."""
+    m = re.match(r"\s*([0-9]+(?:\.[0-9]+)+)", text or "")
+    return m.group(1) if m else None
+
+
+def fetch_latest_versions(timeout: float = 4.0) -> Dict[str, str]:
+    """Fetch the current stable/long-term/v6 versions in parallel.
+
+    Returns only the feeds that answered; callers keep their existing values
+    for anything missing, so an offline run degrades to the cached or
+    configured baseline instead of failing.
+    """
+    def one(item: Tuple[str, str]) -> Tuple[str, Optional[str]]:
+        key, url = item
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as resp:  # nosec - official MikroTik CDN
+                return key, parse_upgrade_feed(
+                    resp.read(64).decode("ascii", "ignore"))
+        except Exception:
+            return key, None
+
+    found: Dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=len(UPGRADE_FEEDS)) as ex:
+        for key, version in ex.map(one, UPGRADE_FEEDS.items()):
+            if version:
+                found[key] = version
+    return found
+
+
+def latest_versions(state_dir: str, ttl: int = 6 * 60 * 60,
+                    force: bool = False) -> Dict[str, str]:
+    """Cached wrapper around :func:`fetch_latest_versions`."""
+    path = Path(state_dir) / "versions.json"
+    cached: Dict[str, str] = {}
+    fetched_at = 0.0
+    try:
+        data = json.loads(path.read_text())
+        cached = data.get("versions") or {}
+        fetched_at = float(data.get("fetched_at") or 0)
+    except Exception:
+        pass
+    if not force and cached and time.time() - fetched_at < ttl:
+        return cached
+
+    found = fetch_latest_versions()
+    if found:
+        merged = {**cached, **found}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"fetched_at": time.time(),
+                                       "versions": merged}, indent=2))
+            os.replace(tmp, path)
+        except Exception:
+            pass
+        return merged
+    return cached
+
+
+def refresh_baselines(cfg: Dict, force: bool = False) -> List[str]:
+    """Replace configured baselines with the current MikroTik releases.
+
+    Controlled by ``baselines.auto_refresh`` (default true). The configured
+    versions remain as the fallback when the feeds are unreachable.
+    """
+    baselines = cfg.setdefault("baselines", {})
+    if not baselines.get("auto_refresh", True):
+        return []
+    try:
+        ttl = int(baselines.get("cache_ttl", 6 * 60 * 60))
+    except (TypeError, ValueError):
+        ttl = 6 * 60 * 60
+    versions = latest_versions(cfg.get("state_dir") or "./state", ttl, force)
+    changed = []
+    for key in ("v6", "v7", "v7_longterm"):
+        version = versions.get(key)
+        if version and baselines.get(key) != version:
+            baselines[key] = version
+            changed.append(f"{key}={version}")
+    return changed
+
+
 def resolve_baselines(cfg: Dict, args, interactive: bool = False) -> None:
+    changed = refresh_baselines(cfg)
+    if changed:
+        print("baselines refreshed from MikroTik: " + ", ".join(changed))
     v6 = getattr(args, "baseline_v6", None) or cfg["baselines"].get("v6")
     v7 = getattr(args, "baseline_v7", None) or cfg["baselines"].get("v7")
     v7lt = getattr(args, "baseline_v7_longterm", None) or cfg["baselines"].get("v7_longterm")

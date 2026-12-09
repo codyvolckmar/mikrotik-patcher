@@ -52,6 +52,39 @@ class TestVersions(unittest.TestCase):
         self.assertIsNone(core.baseline_for(5, "stable", cfg))
 
 
+class TestBaselineRefresh(unittest.TestCase):
+    def test_parse_upgrade_feed(self):
+        self.assertEqual(core.parse_upgrade_feed("7.25.3 1796645366\n"), "7.25.3")
+        self.assertEqual(core.parse_upgrade_feed(" 6.49.24"), "6.49.24")
+        self.assertIsNone(core.parse_upgrade_feed(""))
+        self.assertIsNone(core.parse_upgrade_feed("garbage"))
+
+    def test_refresh_baselines_uses_feeds(self):
+        cfg = core.merge_dict({}, core.DEFAULT_CONFIG)
+        feeds = {"v6": "6.49.99", "v7": "7.99.1", "v7_longterm": "7.98.2"}
+        with patch.object(core, "latest_versions", return_value=feeds):
+            changed = core.refresh_baselines(cfg)
+        self.assertEqual(cfg["baselines"]["v6"], "6.49.99")
+        self.assertEqual(cfg["baselines"]["v7"], "7.99.1")
+        self.assertEqual(cfg["baselines"]["v7_longterm"], "7.98.2")
+        self.assertEqual(len(changed), 3)
+
+    def test_merge_dict_does_not_share_defaults(self):
+        cfg = core.merge_dict({}, core.DEFAULT_CONFIG)
+        cfg["baselines"]["v7"] = "0.0.1"
+        self.assertNotEqual(core.DEFAULT_CONFIG["baselines"]["v7"], "0.0.1")
+
+    def test_refresh_baselines_can_be_disabled(self):
+        cfg = core.merge_dict({}, core.DEFAULT_CONFIG)
+        cfg["baselines"]["auto_refresh"] = False
+        before = dict(cfg["baselines"])
+        with patch.object(core, "latest_versions",
+                          side_effect=AssertionError("must not fetch")):
+            changed = core.refresh_baselines(cfg)
+        self.assertEqual(changed, [])
+        self.assertEqual(cfg["baselines"]["v6"], before["v6"])
+
+
 class TestParsing(unittest.TestCase):
     def test_api_split_slash_form(self):
         self.assertEqual(

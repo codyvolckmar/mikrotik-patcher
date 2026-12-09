@@ -6,11 +6,12 @@ credentials:
   password_env: MIKROTIK_PASSWORD  # read the password from this env var at runtime
                                    # (fallback: interactive getpass prompt)
 
-# Re-check these versions against MikroTik release notes before each cycle.
 baselines:
-  v6: 6.49.24                    # current v6 legacy release
-  v7: 7.25.3                     # current v7 STABLE baseline (contains the 7.24.2 security fix)
-  v7_longterm: 7.24.8            # current v7 LONG-TERM baseline (contains the 7.23.4 security fix)
+  v6: 6.49.24                    # fallback v6 legacy release
+  v7: 7.25.3                     # fallback v7 STABLE baseline (contains the 7.24.2 security fix)
+  v7_longterm: 7.24.8            # fallback v7 LONG-TERM baseline (contains the 7.23.4 security fix)
+  auto_refresh: true             # use upgrade.mikrotik.com; falls back to the values above offline
+  cache_ttl: 21600               # seconds between release checks (6 hours)
 
 # OS security posture (used by the read-only 'audit' command and 'plan')
 security:

@@ -142,6 +142,9 @@ def run_audit(subnet: str, user: str, password: str) -> None:
     CREDS = {"user": user, "password": password}
     error = None
     try:
+        changed = core.refresh_baselines(CFG)
+        if changed:
+            log("Baselines refreshed: " + ", ".join(changed))
         backup_plan()
         log(f"Scanning {subnet} ...")
         set_job(message="Scanning network...", done=0, total=0)
@@ -507,6 +510,9 @@ def make_server(host: str, port: int,
         CFG = cfg
     if CFG is None:
         CFG = core.load_config(config_path(None))
+    changed = core.refresh_baselines(CFG)
+    if changed:
+        log("Baselines refreshed: " + ", ".join(changed))
     load_saved_plan()
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
