@@ -25,7 +25,7 @@ import time
 import traceback
 import webbrowser
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -45,6 +45,8 @@ JOB: Dict[str, Any] = {
     "running": False, "kind": None, "done": 0, "total": 0,
     "message": "", "error": None,
 }
+STOP = threading.Event()
+ACTIVE_CONNS: set = set()
 
 CPE_FIELDS = (
     "ip", "ports", "identity", "version", "version_num", "channel", "arch",
@@ -75,7 +77,9 @@ def finish_job(error: Optional[str] = None) -> None:
     with LOCK:
         JOB["running"] = False
         JOB["error"] = error
-        if error:
+        if STOP.is_set():
+            JOB["message"] = "Stopped by operator"
+        elif error:
             JOB["message"] = "Error"
         else:
             if JOB["total"]:
@@ -87,10 +91,27 @@ def start_job(kind: str, fn) -> bool:
     with LOCK:
         if JOB["running"]:
             return False
+        STOP.clear()
         JOB.update(running=True, kind=kind, done=0, total=0,
                    message="Starting...", error=None)
     threading.Thread(target=fn, daemon=True).start()
     return True
+
+
+def max_parallel() -> int:
+    try:
+        value = int((CFG or core.DEFAULT_CONFIG)["update"].get("max_parallel", 5))
+    except (TypeError, ValueError):
+        value = 5
+    return max(1, min(16, value))
+
+
+def track_conn(conn, add: bool) -> None:
+    with LOCK:
+        if add:
+            ACTIVE_CONNS.add(conn)
+        else:
+            ACTIVE_CONNS.discard(conn)
 
 
 def plan_path() -> Path:
@@ -98,7 +119,9 @@ def plan_path() -> Path:
 
 
 def save_plan() -> None:
-    names = {row["ip"]: row for row in CPES}
+    with LOCK:
+        entries = [dict(row) for row in CPES]
+    names = {row["ip"]: row for row in entries}
     plan = {
         "baselines": (CFG or core.DEFAULT_CONFIG)["baselines"],
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -158,6 +181,9 @@ def run_audit(subnet: str, user: str, password: str) -> None:
                     message=f"Scanning {done}/{total} addresses...")
 
         hosts = core.scan_subnet(subnet, CFG, on_progress=progress)
+        if STOP.is_set():
+            log("Audit stopped by operator after scan")
+            return
         log(f"Found {len(hosts)} MikroTik-like host(s)")
         core.save_state(
             {"scan": {"spec": subnet,
@@ -169,6 +195,9 @@ def run_audit(subnet: str, user: str, password: str) -> None:
         ts = datetime.datetime.now().isoformat(timespec="seconds")
         set_job(done=0, total=len(hosts), message="Reading device versions...")
         for i, host in enumerate(hosts, 1):
+            if STOP.is_set():
+                log("Audit stopped by operator")
+                break
             entry = core.plan_one(host, CREDS, CFG, ts)
             entries.append(entry)
             label = entry.get("identity") or host["ip"]
@@ -194,6 +223,8 @@ def run_audit(subnet: str, user: str, password: str) -> None:
 
 
 def patch_device(entry: Dict[str, Any]) -> None:
+    if STOP.is_set():
+        return
     ip = entry["ip"]
     label = entry.get("identity") or ip
     conn = None
@@ -205,20 +236,31 @@ def patch_device(entry: Dict[str, Any]) -> None:
             entry["notes"] = "cannot connect at patch time (SSH/API)"
             log(f"{label}: cannot connect")
             return
+        track_conn(conn, True)
         try:
             res = core.apply_update(conn, entry, CFG)
         except Exception as exc:
-            entry["status"] = "failed"
-            entry["notes"] = f"update check failed: {exc}"
-            log(f"{label}: update check failed: {exc}")
+            if STOP.is_set():
+                entry["status"] = "pending"
+                entry["notes"] = f"stopped by operator during update check: {exc}"
+                log(f"{label}: stopped")
+            else:
+                entry["status"] = "failed"
+                entry["notes"] = f"update check failed: {exc}"
+                log(f"{label}: update check failed: {exc}")
             return
 
         entry["notes"] = "; ".join(res.get("notes", []))
         if res.get("error"):
-            entry["status"] = "failed"
-            entry["notes"] = "; ".join(
-                x for x in (entry["notes"], res["error"]) if x)
-            log(f"{label}: could not determine update state ({res['error']})")
+            if STOP.is_set():
+                entry["status"] = "pending"
+                entry["notes"] = "stopped by operator during update check"
+                log(f"{label}: stopped")
+            else:
+                entry["status"] = "failed"
+                entry["notes"] = "; ".join(
+                    x for x in (entry["notes"], res["error"]) if x)
+                log(f"{label}: could not determine update state ({res['error']})")
             return
         if not res.get("install_needed"):
             entry["status"] = "completed"
@@ -227,6 +269,11 @@ def patch_device(entry: Dict[str, Any]) -> None:
             log(f"{label}: already up to date")
             return
 
+        if STOP.is_set():
+            entry["status"] = "pending"
+            entry["notes"] = "stopped by operator before install"
+            log(f"{label}: stopped before install")
+            return
         entry["target_version"] = res.get("latest") or entry.get("baseline")
         if CFG["update"].get("method") == "npk":
             core.run_reboot(conn)
@@ -237,11 +284,17 @@ def patch_device(entry: Dict[str, Any]) -> None:
                           "rebooting")
         log(f"{label}: install sent -> {entry['target_version']}")
     except Exception as exc:
-        entry["status"] = "failed"
-        entry["notes"] = f"patch error: {exc}"
-        log(f"{label}: patch error: {exc}")
+        if STOP.is_set():
+            entry["status"] = "pending"
+            entry["notes"] = f"stopped by operator: {exc}"
+            log(f"{label}: stopped")
+        else:
+            entry["status"] = "failed"
+            entry["notes"] = f"patch error: {exc}"
+            log(f"{label}: patch error: {exc}")
     finally:
         if conn is not None:
+            track_conn(conn, False)
             conn.close()
 
 
@@ -257,6 +310,8 @@ def confirm_reboots(entries: List[Dict[str, Any]]) -> None:
         deadline = time.time() + timeout
         ports = entry.get("ports") or [22, 8728]
         while time.time() < deadline:
+            if STOP.is_set():
+                return None
             if not any(core.port_open(entry["ip"], p, 2.0) for p in ports):
                 return True
             time.sleep(2)
@@ -265,6 +320,8 @@ def confirm_reboots(entries: List[Dict[str, Any]]) -> None:
     with ThreadPoolExecutor(max_workers=min(32, len(rebooting))) as ex:
         results = list(ex.map(check, rebooting))
     for entry, went_down in zip(rebooting, results):
+        if went_down is None:
+            continue
         label = entry.get("identity") or entry["ip"]
         if went_down:
             entry["status"] = "rebooted"
@@ -285,21 +342,40 @@ def run_patch(ips: List[str], wait: bool) -> None:
         if not targets:
             raise RuntimeError("no pending devices in selection")
         set_job(done=0, total=len(targets), message="Patching devices...")
-        log(f"Patching {len(targets)} device(s) as {CREDS['user']}")
-        for i, entry in enumerate(targets, 1):
-            label = entry.get("identity") or entry["ip"]
-            set_job(message=f"Patching {label} ({i}/{len(targets)})...")
-            patch_device(entry)
-            save_plan()
-            set_job(done=i, total=len(targets))
-        if wait:
+        log(f"Patching {len(targets)} device(s) as {CREDS['user']} "
+            f"(max {max_parallel()} at a time)")
+        done = 0
+        with ThreadPoolExecutor(
+                max_workers=min(max_parallel(), len(targets))) as ex:
+            futures = {ex.submit(patch_device, entry): entry
+                       for entry in targets}
+            for future in as_completed(futures):
+                entry = futures[future]
+                try:
+                    future.result()
+                except BaseException as exc:
+                    if not STOP.is_set():
+                        entry["status"] = "failed"
+                        entry["notes"] = f"patch worker error: {exc}"
+                        log(f"{entry.get('identity') or entry['ip']}: {exc}")
+                done += 1
+                save_plan()
+                set_job(done=done, total=len(targets),
+                        message=f"Patched {done}/{len(targets)}...")
+        if STOP.is_set():
+            core.mark_install_sent(targets)
+            log("Patch run stopped by operator")
+        elif wait:
             set_job(message="Waiting for devices to go offline...")
             confirm_reboots(targets)
+            if STOP.is_set():
+                core.mark_install_sent(targets)
         else:
             core.mark_install_sent(targets)
             log("Install commands sent; re-run the audit in ~10 minutes to verify")
         save_plan()
-        log("Patch run complete")
+        if not STOP.is_set():
+            log("Patch run complete")
     except BaseException as exc:
         error = f"{type(exc).__name__}: {exc}"
         log(f"ERROR: {error}")
@@ -319,17 +395,34 @@ def run_firmware(ips: List[str], wait: bool) -> None:
             raise RuntimeError("no devices with a RouterBOARD upgrade available")
         set_job(done=0, total=len(targets),
                 message="Upgrading RouterBOARD firmware...")
-        log(f"Upgrading RouterBOARD firmware on {len(targets)} device(s)")
+        log(f"Upgrading RouterBOARD firmware on {len(targets)} device(s) "
+            f"(max {max_parallel()} at a time)")
         opts = argparse.Namespace(wait=wait, dry_run=False)
-        for i, entry in enumerate(targets, 1):
-            label = entry.get("identity") or entry["ip"]
-            set_job(message=f"Firmware: {label} ({i}/{len(targets)})...")
-            core.do_firmware_device(entry, CFG, CREDS, opts)
-            save_plan()
-            log(f"{label}: {entry.get('fw_status','?')} "
-                f"{entry.get('notes','')}")
-            set_job(done=i, total=len(targets))
-        log("Firmware run complete")
+        done = 0
+        with ThreadPoolExecutor(
+                max_workers=min(max_parallel(), len(targets))) as ex:
+            futures = {}
+            for entry in targets:
+                futures[ex.submit(core.do_firmware_device, entry, CFG, CREDS,
+                                  opts, track_conn)] = entry
+            for future in as_completed(futures):
+                entry = futures[future]
+                try:
+                    future.result()
+                except BaseException as exc:
+                    if not STOP.is_set():
+                        entry["fw_status"] = "failed"
+                        entry["notes"] = f"firmware worker error: {exc}"
+                done += 1
+                save_plan()
+                log(f"{entry.get('identity') or entry['ip']}: "
+                    f"{entry.get('fw_status','?')} {entry.get('notes','')}")
+                set_job(done=done, total=len(targets),
+                        message=f"Firmware {done}/{len(targets)}...")
+        if STOP.is_set():
+            log("Firmware run stopped by operator")
+        else:
+            log("Firmware run complete")
     except BaseException as exc:
         error = f"{type(exc).__name__}: {exc}"
         log(f"ERROR: {error}")
@@ -404,6 +497,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "forbidden"}, 403)
             return
         path = urlparse(self.path).path
+        if path == "/api/stop":
+            if not JOB["running"]:
+                self.send_json({"error": "no job is running"}, 400)
+                return
+            STOP.set()
+            set_job(message="Stopping - closing active connections...")
+            log("Emergency stop requested - no new devices will be started")
+            with LOCK:
+                conns = list(ACTIVE_CONNS)
+            for conn in conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self.send_json({"ok": True})
+            return
         try:
             data = self.read_json()
         except Exception as exc:
@@ -885,6 +994,7 @@ INDEX_HTML = r"""<!doctype html>
       <button id="skip-btn" class="btn ghost" type="button">Skip selected</button>
       <button id="patch-btn" class="btn danger" type="button">Patch selected</button>
       <button id="fw-btn" class="btn ghost" type="button">Upgrade firmware</button>
+      <button id="stop-btn" class="btn danger" type="button" disabled>Emergency stop</button>
       <button id="reset-btn" class="btn ghost" type="button">Clear results</button>
     </div>
     <div class="table-wrap">
@@ -1138,6 +1248,8 @@ function render() {
   $("fw-btn").textContent = `Upgrade firmware (${selectedFw.length})`;
   $("skip-btn").disabled = running || selected.size === 0;
   $("reset-btn").disabled = running || cpes.length === 0;
+  $("stop-btn").disabled = !running;
+  $("stop-btn").textContent = running ? "Emergency stop" : "Stopped";
   $("select-pending").disabled = running || visiblePending.length === 0;
   $("refresh-btn").disabled = running;
 
@@ -1253,6 +1365,19 @@ $("patch-btn").addEventListener("click", async () => {
       body: JSON.stringify({ ips })
     });
     selected.clear();
+    poll();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("stop-btn").addEventListener("click", async () => {
+  if (!confirm("Stop the current run?\n\nNo new devices will be started. " +
+               "Devices that already received an install will still reboot."))
+    return;
+  try {
+    await api("/api/stop", { method: "POST", body: "{}" });
+    toast("Stopping after the in-flight devices finish...");
     poll();
   } catch (err) {
     toast(err.message, true);

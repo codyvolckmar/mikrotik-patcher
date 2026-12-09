@@ -32,6 +32,7 @@ update:
   pin_baseline: false            # true = force baselines.v7 / v7_longterm instead
   channel: stable                # only used if preserve_channel is false, or channel is unknown
   routerboard: true              # after the RouterOS reboot, flash matching RouterBOARD firmware
+  max_parallel: 5                # web UI: patch/firmware devices at a time
   check_timeout: 240             # seconds allowed for check-for-updates
   npk_cache: ./npk-cache
 

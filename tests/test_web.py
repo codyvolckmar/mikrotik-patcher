@@ -144,6 +144,23 @@ class TestWebUI(unittest.TestCase):
         web_ui.CPES.clear()
         web_ui.CREDS = None
 
+    def test_9_emergency_stop_endpoint(self):
+        web_ui.STOP.clear()
+        web_ui.JOB.update(running=True, kind="patch")
+        status, body = self.request("/api/stop", "POST", {})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(web_ui.STOP.is_set())
+        web_ui.STOP.clear()
+        web_ui.JOB.update(running=False, kind=None)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.request("/api/stop", "POST", {})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_10_parallel_limit_is_configurable(self):
+        self.cfg["update"]["max_parallel"] = 3
+        self.assertEqual(web_ui.max_parallel(), 3)
+        self.cfg["update"]["max_parallel"] = 5
+
     def test_8_firmware_upgrade_flow(self):
         web_ui.CPES.append({
             "ip": "192.0.2.60", "ports": [22], "identity": "cpe-fw",

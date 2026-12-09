@@ -171,7 +171,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "scan": {"subnet": None, "ports": DEFAULT_PORTS, "threads": 128, "timeout": 0.7},
     "update": {"method": "auto", "channel": "stable",
                "preserve_channel": True, "pin_baseline": False,
-               "routerboard": True,
+               "routerboard": True, "max_parallel": 5,
                "check_timeout": 240, "npk_cache": "./npk-cache"},
     "reboot": {"offline_timeout": 240},
     "state_dir": "./state",
@@ -1108,7 +1108,8 @@ def upgrade_firmware_if_needed(conn, cpe: Dict, cfg: Dict,
     return True
 
 
-def do_firmware_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
+def do_firmware_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts,
+                       on_conn=None) -> None:
     """Check one already-rebooted device and flash its RouterBOARD firmware."""
     conn, _ = open_transport(cpe["ip"], cpe.get("ports") or [],
                              creds["user"], creds["password"])
@@ -1116,6 +1117,8 @@ def do_firmware_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> Non
         cpe["fw_status"] = "failed"
         cpe["notes"] = "cannot connect for RouterBOARD firmware check"
         return
+    if on_conn is not None:
+        on_conn(conn, True)
     try:
         sent = upgrade_firmware_if_needed(conn, cpe, cfg,
                                           bool(getattr(opts, "dry_run", False)))
@@ -1131,6 +1134,8 @@ def do_firmware_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> Non
                 cpe["notes"] = ("firmware upgrade sent but the device never "
                                 "went offline")
     finally:
+        if on_conn is not None:
+            on_conn(conn, False)
         conn.close()
 
 

@@ -138,6 +138,10 @@ If you prefer a browser:
 .venv/bin/python web_ui.py --iface eth0    # bind to a LAN interface
 ```
 
+Patching and firmware runs use up to `update.max_parallel` workers (default 5).
+**Emergency stop** stops starting new devices and closes active connections;
+any install already accepted still reboots.
+
 It serves a single-page UI on port 8765 (`http://127.0.0.1:8765/` by default,
 or the interface address with `--iface`):
 
