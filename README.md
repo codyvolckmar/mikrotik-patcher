@@ -83,9 +83,32 @@ Run the cycle:
 ```
 
 Then wait ~10 minutes and run the read-only audit again to confirm versions.
+If the audit shows RouterBOARD firmware updates, run:
+
+```bash
+.venv/bin/python cpe_patcher.py firmware --auto
+```
 
 `python3 patch_cycle.py` also works after setup: the script re-executes itself
 inside `.venv` if the dependencies are not available in the current interpreter.
+
+## RouterBOARD firmware
+
+RouterOS and RouterBOARD firmware are separate. Each RouterOS release bundles a
+matching board firmware, but it only becomes installable **after the RouterOS
+upgrade has rebooted** into the new release. The tool handles this as two passes:
+
+1. `patch` installs RouterOS and reboots. (With no `--wait`, it records `sent`.)
+2. After the device is back, `audit`/`plan` marks it `fw_status=upgrade`, and
+   `cpe_patcher.py firmware --auto` flashes the board.
+
+The firmware pass logs in, compares `current-firmware` with `upgrade-firmware`,
+runs `/system routerboard upgrade` (answering the `y` prompt), then reboots.
+A normal `patch` run also does this automatically when RouterOS is already
+current, so re-running `patch` after the reboot has the same effect.
+
+Set `update.routerboard: false` to skip the firmware phase. Devices without a
+RouterBOARD (CHR/x86) report `none`.
 
 ## Web UI
 
@@ -102,10 +125,13 @@ or the interface address with `--iface`):
 1. Enter the network, username and password, then **Scan & audit**.
 2. Review status and current/baseline version.
 3. Click a summary chip — **need update**, **vulnerable**, **v6 legacy**,
-   **at baseline**, **skipped** or **failed** — to filter the table. Click the
-   active chip again (or **total**) to show everything.
+   **awaiting verify**, **firmware**, **at baseline**, **skipped** or
+   **failed** — to filter the table. Click the active chip again (or **total**)
+   to show everything.
 4. Tick devices (or **Select pending**) and press **Patch selected**.
-5. Watch progress and the activity log; results are saved to `state/plan.json`.
+5. After the RouterOS reboot, use the **firmware** chip, tick those devices and
+   press **Upgrade firmware**.
+6. Watch progress and the activity log; results are saved to `state/plan.json`.
    Installs are sent without blocking; re-run the audit in ~10 minutes to
    verify versions. Use `--wait` on the CLI if you explicitly want to block.
 
@@ -132,7 +158,10 @@ requires `--allow-remote`. Credentials live in server memory only;
 2. **Dry run** the wizard (`--dry-run`) to see each current → target pair.
 3. **Pilot** one low-risk CPE with `test_patch.py --install`.
 4. **Patch** the fleet with the wizard (or `--yes` only if you really mean it).
-5. **Verify** with another read-only audit. Rebooted CPEs sometimes change IP;
+5. **RouterBOARD firmware**: after the RouterOS reboot, run the audit again and
+   then `cpe_patcher.py firmware --auto` for devices showing an upgrade. This
+   needs a second reboot.
+6. **Verify** with another read-only audit. Rebooted CPEs sometimes change IP;
    scan the management range that is stable.
 
 ## Commands
@@ -145,7 +174,8 @@ requires `--allow-remote`. Credentials live in server memory only;
 | `cpe_patcher.py audit --subnet CIDR` | Read-only scan + version report |
 | `cpe_patcher.py scan --subnet CIDR` | Discover devices, write `state/scan.json` |
 | `cpe_patcher.py plan --user NAME` | Read versions, compute gaps, write `state/plan.json` |
-| `cpe_patcher.py patch --user NAME` | Approve/patch from an existing plan |
+| `cpe_patcher.py patch --user NAME` | Approve/patch RouterOS from an existing plan |
+| `cpe_patcher.py firmware --auto` | Flash RouterBOARD firmware after the RouterOS reboot |
 | `cpe_patcher.py report` | Show the last plan |
 | `cpe_patcher.py inventory --out hosts.ini` | Export pending devices for Ansible |
 | `winbox_only.py` | List devices with Winbox but no SSH/API |

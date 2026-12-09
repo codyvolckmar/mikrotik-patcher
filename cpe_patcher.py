@@ -171,6 +171,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "scan": {"subnet": None, "ports": DEFAULT_PORTS, "threads": 128, "timeout": 0.7},
     "update": {"method": "auto", "channel": "stable",
                "preserve_channel": True, "pin_baseline": False,
+               "routerboard": True,
                "check_timeout": 240, "npk_cache": "./npk-cache"},
     "reboot": {"offline_timeout": 240},
     "state_dir": "./state",
@@ -249,10 +250,18 @@ class SSHTransport:
         )
         self._client = cli
 
-    def run(self, cmd: str, timeout: int = 180) -> str:
+    def run(self, cmd: str, timeout: int = 180,
+            confirm: Optional[str] = None) -> str:
         if self._client is None:
             self.connect()
         stdin, stdout, stderr = self._client.exec_command(cmd, timeout=timeout)
+        if confirm:
+            # RouterOS asks "Really upgrade? [y/n]" for routerboard/reboot.
+            try:
+                stdin.write(confirm + "\n")
+                stdin.flush()
+            except Exception:
+                pass
         data = bytearray()
         chan = stdout.channel
         chan.settimeout(1.0)
@@ -304,7 +313,7 @@ class SSHTransport:
 
 
 KNOWN_VERBS = {"print", "get", "set", "call", "install", "reboot",
-               "check-for-updates", "uninstall", "add", "remove"}
+               "upgrade", "check-for-updates", "uninstall", "add", "remove"}
 
 
 class APITransport:
@@ -376,7 +385,8 @@ class APITransport:
                 lines.append(str(row))
         return "\n".join(lines)
 
-    def run(self, cmd: str, timeout: int = 180) -> str:
+    def run(self, cmd: str, timeout: int = 180,
+            confirm: Optional[str] = None) -> str:
         if self._api is None:
             self.connect()
         path, verb, params = self._split(cmd)
@@ -433,11 +443,41 @@ def open_transport(host: str, open_ports: List[int], user: str, password: str,
     return None, None
 
 
-def run(conn, cmd: str, timeout: int = 180) -> str:
+def run(conn, cmd: str, timeout: int = 180,
+        confirm: Optional[str] = None) -> str:
     try:
-        return conn.run(cmd, timeout=timeout)
+        if confirm is None:
+            return conn.run(cmd, timeout=timeout)
+        return conn.run(cmd, timeout=timeout, confirm=confirm)
     except Exception as e:
         raise RuntimeError(f"command failed on {conn.host} ({cmd}): {e}") from e
+
+
+def parse_routerboard(out: str) -> Dict[str, Any]:
+    """Parse ``/system routerboard print`` into current/upgrade firmware.
+
+    RouterOS bundles the matching RouterBOARD firmware inside each RouterOS
+    release.  After a RouterOS upgrade and reboot, ``upgrade-firmware`` is
+    newer than ``current-firmware`` until the board itself is flashed.
+    """
+    present_raw = (parse_kv(out, "routerboard") or "").strip().lower()
+    current = (parse_kv(out, "current-firmware") or "").strip()
+    upgrade = (parse_kv(out, "upgrade-firmware") or "").strip()
+    present = present_raw == "yes" or bool(current or upgrade)
+    if present_raw == "no" or not present:
+        status = "none"
+    elif not current or not upgrade:
+        status = "unknown"
+    elif version_compare(upgrade, current) > 0:
+        status = "upgrade"
+    else:
+        status = "current"
+    return {"fw_present": present, "fw_current": current,
+            "fw_upgrade": upgrade, "fw_status": status}
+
+
+def fetch_routerboard(conn) -> Dict[str, Any]:
+    return parse_routerboard(run(conn, "/system routerboard print"))
 
 
 def fetch_device_info(conn) -> Dict[str, Any]:
@@ -461,6 +501,11 @@ def fetch_device_info(conn) -> Dict[str, Any]:
         info["macs"] = sorted(set(_MAC_RE.findall(run(conn, "/interface ethernet print detail"))))[:8]
     except Exception:
         info["macs"] = []
+    try:
+        info.update(fetch_routerboard(conn))
+    except Exception:
+        info.update({"fw_present": None, "fw_current": "",
+                     "fw_upgrade": "", "fw_status": "unknown"})
     return info
 
 
@@ -892,11 +937,21 @@ def run_install(conn) -> None:
     time.sleep(5)
 
 
-def run_reboot(conn) -> None:
-    """Apply an uploaded .npk: RouterOS installs packages from root on boot."""
-    print("  rebooting to apply uploaded package ... (connection drop is expected)")
+def run_routerboard_upgrade(conn) -> None:
+    """Flash the RouterBOARD firmware bundled with the running RouterOS."""
+    print("  upgrading RouterBOARD firmware ...")
     try:
-        conn.run("/system reboot", timeout=60)
+        conn.run("/system routerboard upgrade", timeout=120, confirm="y")
+    except Exception:
+        pass  # connection may drop while the board flashes
+    time.sleep(2)
+
+
+def run_reboot(conn) -> None:
+    """Reboot; RouterOS may ask for confirmation on some release branches."""
+    print("  rebooting ... (connection drop is expected)")
+    try:
+        conn.run("/system reboot", timeout=60, confirm="y")
     except Exception:
         pass  # connection died = normal
     time.sleep(5)
@@ -941,6 +996,57 @@ def apply_update(conn, cpe: Dict, cfg: Dict) -> Dict[str, Any]:
     raise RuntimeError(f"unknown update method: {method}")
 
 
+def upgrade_firmware_if_needed(conn, cpe: Dict, cfg: Dict,
+                               dry_run: bool = False) -> bool:
+    """Flash RouterBOARD firmware when the running RouterOS bundles a newer one.
+
+    Returns True when an upgrade was sent (the caller must expect a reboot).
+    """
+    if not cfg["update"].get("routerboard", True):
+        return False
+    fw = fetch_routerboard(conn)
+    cpe.update(fw)
+    if fw["fw_status"] != "upgrade":
+        return False
+    current, upgrade = fw["fw_current"], fw["fw_upgrade"]
+    if dry_run:
+        print(f"  [dry-run] would upgrade RouterBOARD firmware "
+              f"{current} -> {upgrade}")
+        return False
+    run_routerboard_upgrade(conn)
+    run_reboot(conn)
+    cpe["fw_status"] = "sent"
+    note = f"RouterBOARD firmware {current} -> {upgrade}; reboot sent"
+    cpe["notes"] = "; ".join(x for x in [cpe.get("notes", ""), note] if x)
+    return True
+
+
+def do_firmware_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
+    """Check one already-rebooted device and flash its RouterBOARD firmware."""
+    conn, _ = open_transport(cpe["ip"], cpe.get("ports") or [],
+                             creds["user"], creds["password"])
+    if conn is None:
+        cpe["fw_status"] = "failed"
+        cpe["notes"] = "cannot connect for RouterBOARD firmware check"
+        return
+    try:
+        sent = upgrade_firmware_if_needed(conn, cpe, cfg,
+                                          bool(getattr(opts, "dry_run", False)))
+        if not sent:
+            return
+        if getattr(opts, "wait", False):
+            if wait_offline(cpe, cfg):
+                cpe["fw_status"] = "rebooted"
+                cpe["notes"] = "; ".join(x for x in [
+                    cpe.get("notes", ""), "firmware reboot confirmed"] if x)
+            else:
+                cpe["fw_status"] = "failed"
+                cpe["notes"] = ("firmware upgrade sent but the device never "
+                                "went offline")
+    finally:
+        conn.close()
+
+
 def do_patch_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
     conn, transport = open_transport(cpe["ip"], cpe.get("ports") or [],
                                      creds["user"], creds["password"])
@@ -956,6 +1062,18 @@ def do_patch_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts) -> None:
             cpe["notes"] = "; ".join(x for x in (cpe["notes"], res["error"]) if x)
             return
         if not res["install_needed"]:
+            # RouterOS is current. The matching RouterBOARD firmware was
+            # bundled by the reboot that got us here, so this is the pass that
+            # can flash it.
+            if cfg["update"].get("routerboard", True):
+                try:
+                    if upgrade_firmware_if_needed(conn, cpe, cfg, opts.dry_run):
+                        cpe["status"] = "rebooting"
+                        return
+                except Exception as exc:
+                    cpe["notes"] = "; ".join(x for x in [
+                        cpe.get("notes", ""),
+                        f"RouterBOARD check failed: {exc}"] if x)
             cpe["status"] = "completed"
             cpe["notes"] = "; ".join(x for x in (cpe["notes"], "nothing to install") if x)
             return
@@ -979,8 +1097,10 @@ def mark_install_sent(entries: List[Dict[str, Any]]) -> None:
     for entry in entries:
         if entry.get("status") == "rebooting":
             entry["status"] = "sent"
-            entry["notes"] = ("install sent; re-run scan/plan in ~10 minutes "
-                              "to verify the version")
+            extra = ("install sent; re-run scan/plan in ~10 minutes "
+                     "to verify the version")
+            entry["notes"] = "; ".join(x for x in [
+                entry.get("notes", ""), extra] if x)
 
 
 def run_device(cpe: Dict, cfg: Dict, creds: Dict[str, str], opts, state_path: str, state: Dict) -> None:
@@ -1068,7 +1188,8 @@ def audit_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict) -> Dict[st
     ip = host["ip"]
     ports = host.get("ports") or probe_ports(ip, cfg["scan"]["ports"], cfg["scan"]["timeout"])
     row = {"ip": ip, "ports": ports, "hostname": "", "version": "", "arch": "",
-           "board": "", "baseline": "", "status": "unreachable", "notes": ""}
+           "board": "", "baseline": "", "status": "unreachable", "notes": "",
+           "fw_current": "", "fw_upgrade": "", "fw_status": "unknown"}
     has_login_port = any(p in ports for p in (22, 8728, 8729))
     if not has_login_port:
         row["status"] = "no transport"
@@ -1092,6 +1213,8 @@ def audit_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict) -> Dict[st
     row["channel"] = info.get("channel") or ""
     row["arch"] = info.get("arch") or ""
     row["board"] = info.get("board") or ""
+    for key in ("fw_present", "fw_current", "fw_upgrade", "fw_status"):
+        row[key] = info.get(key)
     sec, sec_note = security_status(row["version"], row["channel"], cfg)
     row["security_status"], row["security_note"] = sec, sec_note
     m = re.search(r"([0-9]+)", row["version"])
@@ -1258,6 +1381,43 @@ AUDIT_STATUS_ORDER = ["vulnerable", "update", "ok", "eol-other", "no transport",
                      "auth-failed", "unreachable", "error", "other"]
 
 
+def cmd_firmware(args, cfg) -> None:
+    """Flash RouterBOARD firmware on devices already running the new RouterOS."""
+    creds = resolve_credentials(cfg, args)
+    plan_path = Path(args.plan or f"{cfg['state_dir']}/plan.json")
+    state = load_state(str(plan_path))
+    lock = acquire_lock(str(plan_path.with_name(plan_path.name + ".lock")))
+    try:
+        entries = state["cpes"]
+        wanted = set(args.ip or [])
+        if wanted:
+            targets = [e for e in entries if e["ip"] in wanted]
+        else:
+            targets = [e for e in entries if e.get("fw_status") == "upgrade"]
+        if not targets:
+            print("nothing to do - no RouterBOARD firmware upgrades found")
+            return
+        print(f"RouterBOARD firmware: {len(targets)} device(s) to check")
+        opts = argparse.Namespace(dry_run=args.dry_run, wait=args.wait)
+        for i, entry in enumerate(targets, 1):
+            name = entry.get("identity") or entry["ip"]
+            print(f"=> {name} ({entry['ip']}) "
+                  f"{entry.get('fw_current') or '?'} -> "
+                  f"{entry.get('fw_upgrade') or '?'}")
+            if not args.auto and not args.dry_run:
+                answer = input(f"  upgrade routerboard firmware? [y/N] ").strip().lower()
+                if answer not in ("y", "yes"):
+                    continue
+            do_firmware_device(entry, cfg, creds, opts)
+            save_state(state, str(plan_path))
+            print(f"  -> {entry.get('fw_status','?')}  {entry.get('notes','')}")
+            if i < len(targets):
+                print()
+    finally:
+        lock.close()
+    print(f"state saved: {plan_path}")
+
+
 def cmd_audit(args, cfg) -> None:
     """Read-only scan + version/security audit. Never sends set/install."""
     resolve_baselines(cfg, args, interactive=False)
@@ -1364,6 +1524,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="wait for each device to go offline after install")
     p_patch.add_argument("--dry-run", action="store_true", help="show commands only")
 
+    p_fw = sub.add_parser("firmware", parents=[common],
+                          help="flash RouterBOARD firmware after a RouterOS reboot")
+    p_fw.add_argument("--plan", default=None, help="plan JSON (default state/plan.json)")
+    p_fw.add_argument("--ip", action="append", default=None,
+                      help="device IP (repeatable); default: all with an upgrade available")
+    p_fw.add_argument("--user", default=None)
+    p_fw.add_argument("--auto", action="store_true", help="upgrade all without prompting")
+    p_fw.add_argument("--wait", action="store_true",
+                      help="wait for each device to go offline after the firmware reboot")
+    p_fw.add_argument("--dry-run", action="store_true", help="show commands only")
+
     p_audit = sub.add_parser("audit", parents=[common],
                              help="read-only scan + version/security audit (never changes devices)")
     p_audit.add_argument("--subnet", default=None, help="CIDR or range; defaults to scan.subnet")
@@ -1396,6 +1567,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd_plan(args, cfg)
         elif args.command == "patch":
             cmd_patch(args, cfg)
+        elif args.command == "firmware":
+            cmd_firmware(args, cfg)
         elif args.command == "audit":
             cmd_audit(args, cfg)
         elif args.command == "report":

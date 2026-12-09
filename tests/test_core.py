@@ -221,6 +221,60 @@ class TestUpdateLogic(unittest.TestCase):
         self.assertFalse(any("set channel=" in c for c in conn.commands))
 
 
+class TestRouterboard(unittest.TestCase):
+    def test_parse_upgrade_available(self):
+        out = ("       routerboard: yes\n"
+               "  current-firmware: 7.24.7\n"
+               "  upgrade-firmware: 7.25.3\n")
+        fw = core.parse_routerboard(out)
+        self.assertTrue(fw["fw_present"])
+        self.assertEqual(fw["fw_current"], "7.24.7")
+        self.assertEqual(fw["fw_upgrade"], "7.25.3")
+        self.assertEqual(fw["fw_status"], "upgrade")
+
+    def test_parse_current_and_chr(self):
+        current = core.parse_routerboard(
+            "routerboard: yes\ncurrent-firmware: 7.25.3\n"
+            "upgrade-firmware: 7.25.3\n")
+        self.assertEqual(current["fw_status"], "current")
+        self.assertEqual(core.parse_routerboard("routerboard: no\n")["fw_status"],
+                         "none")
+        self.assertEqual(core.parse_routerboard("")["fw_status"], "none")
+
+    def test_api_split_routerboard_upgrade(self):
+        self.assertEqual(
+            core.APITransport._split("/system routerboard upgrade"),
+            ("/system/routerboard", "upgrade", {}))
+
+    def test_upgrade_sends_firmware_then_reboot(self):
+        conn = FakeConn({"/system routerboard print":
+                         "routerboard: yes\ncurrent-firmware: 6.49.23\n"
+                         "upgrade-firmware: 6.49.24\n"})
+        cpe = {"ip": "192.0.2.9", "notes": "os current"}
+        cfg = core.merge_dict({}, core.DEFAULT_CONFIG)
+        with patch.object(core, "run_routerboard_upgrade") as fw, \
+             patch.object(core, "run_reboot") as reboot:
+            sent = core.upgrade_firmware_if_needed(conn, cpe, cfg)
+        self.assertTrue(sent)
+        fw.assert_called_once_with(conn)
+        reboot.assert_called_once_with(conn)
+        self.assertEqual(cpe["fw_status"], "sent")
+        self.assertIn("6.49.23 -> 6.49.24", cpe["notes"])
+
+    def test_firmware_dry_run_changes_nothing(self):
+        conn = FakeConn({"/system routerboard print":
+                         "routerboard: yes\ncurrent-firmware: 7.24.7\n"
+                         "upgrade-firmware: 7.25.3\n"})
+        cpe = {"ip": "192.0.2.9", "notes": ""}
+        cfg = core.merge_dict({}, core.DEFAULT_CONFIG)
+        with patch.object(core, "run_routerboard_upgrade") as fw, \
+             patch.object(core, "run_reboot"):
+            sent = core.upgrade_firmware_if_needed(conn, cpe, cfg, dry_run=True)
+        self.assertFalse(sent)
+        fw.assert_not_called()
+        self.assertEqual(cpe["fw_status"], "upgrade")
+
+
 class TestPlan(unittest.TestCase):
     def outputs(self, version):
         return {
@@ -229,6 +283,9 @@ class TestPlan(unittest.TestCase):
                                "architecture-name: arm64\nboard-name: hAP ac2"),
             "package update print": "channel: stable",
             "ethernet print detail": "",
+            "routerboard print": ("routerboard: yes\n"
+                                  "current-firmware: 7.24.7\n"
+                                  "upgrade-firmware: 7.25.3\n"),
         }
 
     def test_plan_pending_when_below_baseline(self):
@@ -242,6 +299,8 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(entry["baseline"], core.DEFAULT_V7)
         self.assertEqual(entry["security_status"], "vulnerable")
         self.assertEqual(entry["major"], 7)
+        self.assertEqual(entry["fw_status"], "upgrade")
+        self.assertEqual(entry["fw_current"], "7.24.7")
 
     def test_plan_completed_at_baseline(self):
         host = {"ip": "192.0.2.10", "ports": [22], "mikrotik": True}

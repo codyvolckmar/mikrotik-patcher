@@ -50,6 +50,7 @@ CPE_FIELDS = (
     "ip", "ports", "identity", "version", "version_num", "channel", "arch",
     "board", "baseline", "major", "status", "security_status",
     "security_note", "notes", "target_version",
+    "fw_present", "fw_current", "fw_upgrade", "fw_status",
 )
 
 
@@ -301,6 +302,35 @@ def run_patch(ips: List[str], wait: bool) -> None:
         finish_job(error)
 
 
+def run_firmware(ips: List[str], wait: bool) -> None:
+    error = None
+    wanted = set(ips)
+    targets = [e for e in CPES
+               if e["ip"] in wanted and e.get("fw_status") == "upgrade"]
+    try:
+        if not targets:
+            raise RuntimeError("no devices with a RouterBOARD upgrade available")
+        set_job(done=0, total=len(targets),
+                message="Upgrading RouterBOARD firmware...")
+        log(f"Upgrading RouterBOARD firmware on {len(targets)} device(s)")
+        opts = argparse.Namespace(wait=wait, dry_run=False)
+        for i, entry in enumerate(targets, 1):
+            label = entry.get("identity") or entry["ip"]
+            set_job(message=f"Firmware: {label} ({i}/{len(targets)})...")
+            core.do_firmware_device(entry, CFG, CREDS, opts)
+            save_plan()
+            log(f"{label}: {entry.get('fw_status','?')} "
+                f"{entry.get('notes','')}")
+            set_job(done=i, total=len(targets))
+        log("Firmware run complete")
+    except BaseException as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        log(f"ERROR: {error}")
+        log(traceback.format_exc().strip())
+    finally:
+        finish_job(error)
+
+
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
@@ -428,6 +458,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             wait = bool(data.get("wait", False))
             if not start_job("patch", lambda: run_patch(selected, wait)):
+                self.send_json({"error": "another job is already running"}, 409)
+                return
+            self.send_json({"ok": True})
+            return
+
+        if path == "/api/firmware":
+            if CREDS is None:
+                self.send_json({"error": "run an audit first (credentials are "
+                                         "held in memory)"}, 400)
+                return
+            ips = data.get("ips") or []
+            if not isinstance(ips, list):
+                self.send_json({"error": "ips must be a list"}, 400)
+                return
+            eligible = {e["ip"] for e in CPES
+                        if e.get("fw_status") == "upgrade"}
+            selected = [str(ip) for ip in ips if str(ip) in eligible]
+            if not selected:
+                self.send_json({"error": "no RouterBOARD firmware upgrades "
+                                         "in selection"}, 400)
+                return
+            wait = bool(data.get("wait", False))
+            if not start_job("firmware", lambda: run_firmware(selected, wait)):
                 self.send_json({"error": "another job is already running"}, 409)
                 return
             self.send_json({"ok": True})
@@ -818,6 +871,7 @@ INDEX_HTML = r"""<!doctype html>
       <button id="refresh-btn" class="btn ghost" type="button">Refresh</button>
       <button id="skip-btn" class="btn ghost" type="button">Skip selected</button>
       <button id="patch-btn" class="btn danger" type="button">Patch selected</button>
+      <button id="fw-btn" class="btn ghost" type="button">Upgrade firmware</button>
       <button id="reset-btn" class="btn ghost" type="button">Clear results</button>
     </div>
     <div class="table-wrap">
@@ -825,11 +879,11 @@ INDEX_HTML = r"""<!doctype html>
         <thead>
           <tr>
             <th class="check"></th><th>Status</th><th>Device</th><th>IP</th>
-            <th>Current</th><th>Baseline</th><th>Notes</th>
+            <th>Current</th><th>Baseline</th><th>RouterBOARD</th><th>Notes</th>
           </tr>
         </thead>
         <tbody id="rows">
-          <tr><td colspan="7" class="empty">No devices yet. Enter a network
+          <tr><td colspan="8" class="empty">No devices yet. Enter a network
             and run an audit.</td></tr>
         </tbody>
       </table>
@@ -857,7 +911,7 @@ let activeFilter = "all";
 const FILTER_LABELS = {
   all: "all devices", pending: "need update", vulnerable: "vulnerable",
   eol: "v6 legacy", completed: "at baseline", skipped: "skipped",
-  failed: "failed", verify: "awaiting verify"
+  failed: "failed", verify: "awaiting verify", firmware: "RouterBOARD firmware"
 };
 let pollTimer = null;
 let toastTimer = null;
@@ -919,6 +973,7 @@ function filteredCpes(cpes) {
     case "failed": return cpes.filter((c) => c.status === "failed");
     case "verify": return cpes.filter((c) =>
       ["sent", "rebooting", "rebooted"].includes(c.status));
+    case "firmware": return cpes.filter((c) => c.fw_status === "upgrade");
     default: return cpes;
   }
 }
@@ -934,17 +989,29 @@ function setFilter(filter) {
 }
 
 function row(cpe) {
-  const canPatch = cpe.status === "pending";
+  const canSelect = cpe.status === "pending" || cpe.fw_status === "upgrade";
+  let fw = "—";
+  if (cpe.fw_current) {
+    fw = cpe.fw_current;
+    if (cpe.fw_status === "upgrade" && cpe.fw_upgrade)
+      fw += ` → ${cpe.fw_upgrade}`;
+    if (cpe.fw_status === "sent") fw += " (rebooting)";
+  } else if (cpe.fw_present === false) {
+    fw = "none";
+  }
+  const fwBit = cpe.fw_status === "upgrade"
+    ? `<div class="sub" style="color:#b54708;font-weight:600">update ready</div>` : "";
   return `<tr>
     <td class="check"><input type="checkbox" data-ip="${esc(cpe.ip)}"
         ${selected.has(cpe.ip) ? "checked" : ""}
-        ${canPatch ? "" : "disabled"}></td>
+        ${canSelect ? "" : "disabled"}></td>
     <td>${statusPill(cpe.status)}</td>
     <td><div class="host">${esc(cpe.identity || "-")}</div>
         <div class="sub">${esc(cpe.board || "")}</div></td>
     <td class="mono">${esc(cpe.ip)}</td>
     <td class="mono">${esc(cpe.version_num || cpe.version || "?")}</td>
     <td class="mono">${esc(cpe.baseline || "-")}</td>
+    <td class="mono">${esc(fw)}${fwBit}</td>
     <td class="notes">${esc(cpe.notes || "")}</td>
   </tr>`;
 }
@@ -957,7 +1024,8 @@ function render() {
   const visiblePending = visible.filter((c) => c.status === "pending");
 
   for (const ip of Array.from(selected)) {
-    if (!pending.some((c) => c.ip === ip)) selected.delete(ip);
+    if (!cpes.some((c) => c.ip === ip &&
+        (c.status === "pending" || c.fw_status === "upgrade"))) selected.delete(ip);
   }
 
   const count = (fn) => cpes.filter(fn).length;
@@ -972,6 +1040,8 @@ function render() {
     chip("v6 legacy", count((c) => c.security_status === "eol"),
          count((c) => c.security_status === "eol") ? "warm" : "", "eol"),
     chip("awaiting verify", awaiting, awaiting ? "warm" : "", "verify"),
+    chip("firmware", count((c) => c.fw_status === "upgrade"),
+         count((c) => c.fw_status === "upgrade") ? "warm" : "", "firmware"),
     chip("at baseline", count((c) => c.status === "completed"), "good", "completed"),
     chip("skipped", count((c) => c.status === "skipped"), "", "skipped"),
     chip("failed", count((c) => c.status === "failed"),
@@ -990,7 +1060,7 @@ function render() {
     : "";
   $("rows").innerHTML = visible.length
     ? visible.map(row).join("")
-    : `<tr><td colspan="7" class="empty">${cpes.length
+    : `<tr><td colspan="8" class="empty">${cpes.length
         ? "No devices match this filter."
         : "No devices yet. Enter a network and run an audit."}</td></tr>`;
 
@@ -1021,9 +1091,18 @@ function render() {
   $("audit-btn").disabled = running;
   $("audit-btn").textContent = running && job.kind === "audit"
     ? "Working..." : "Scan & audit";
-  $("patch-btn").disabled = running || selected.size === 0 || !state.has_creds;
+  const selectedPending = Array.from(selected).filter((ip) =>
+    cpes.some((c) => c.ip === ip && c.status === "pending"));
+  const selectedFw = Array.from(selected).filter((ip) =>
+    cpes.some((c) => c.ip === ip && c.fw_status === "upgrade"));
+  $("patch-btn").disabled = running || selectedPending.length === 0 || !state.has_creds;
   $("patch-btn").title = state.has_creds ? "" : "Unlock patching with credentials first";
-  $("patch-btn").textContent = `Patch selected (${selected.size})`;
+  $("patch-btn").textContent = `Patch selected (${selectedPending.length})`;
+  $("fw-btn").disabled = running || selectedFw.length === 0 || !state.has_creds;
+  $("fw-btn").title = state.has_creds
+    ? "Flash the RouterBOARD firmware bundled with the running RouterOS"
+    : "Unlock patching with credentials first";
+  $("fw-btn").textContent = `Upgrade firmware (${selectedFw.length})`;
   $("skip-btn").disabled = running || selected.size === 0;
   $("reset-btn").disabled = running || cpes.length === 0;
   $("select-pending").disabled = running || visiblePending.length === 0;
@@ -1122,16 +1201,39 @@ $("audit-form").addEventListener("submit", async (ev) => {
 });
 
 $("patch-btn").addEventListener("click", async () => {
-  if (selected.size === 0) return;
+  const ips = Array.from(selected).filter((ip) =>
+    state.cpes.some((c) => c.ip === ip && c.status === "pending"));
+  if (ips.length === 0) return;
   const ok = confirm(
-    `Patch ${selected.size} device(s)?\n\n` +
+    `Patch ${ips.length} device(s)?\n\n` +
     "Each device will install an update and reboot. This cannot be undone " +
     "from here.");
   if (!ok) return;
   try {
     await api("/api/patch", {
       method: "POST",
-      body: JSON.stringify({ ips: Array.from(selected) })
+      body: JSON.stringify({ ips })
+    });
+    selected.clear();
+    poll();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("fw-btn").addEventListener("click", async () => {
+  const ips = Array.from(selected).filter((ip) =>
+    state.cpes.some((c) => c.ip === ip && c.fw_status === "upgrade"));
+  if (ips.length === 0) return;
+  const ok = confirm(
+    `Upgrade RouterBOARD firmware on ${ips.length} device(s)?\n\n` +
+    "The board flashes the firmware bundled with the running RouterOS, then " +
+    "reboots. Do this only after the RouterOS upgrade has rebooted.");
+  if (!ok) return;
+  try {
+    await api("/api/firmware", {
+      method: "POST",
+      body: JSON.stringify({ ips })
     });
     selected.clear();
     poll();

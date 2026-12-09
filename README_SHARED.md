@@ -15,7 +15,9 @@ Manual setup:
 4. Pilot one: `.venv/bin/python test_patch.py --ip <ip> --user admin` then
    `--install` if it looks right.
 5. Patch: `.venv/bin/python patch_cycle.py --subnet <cidr>`
-6. Wait ~10 minutes, then audit again to verify.
+6. Wait ~10 minutes, then audit again. If it flags firmware, run
+   `.venv/bin/python cpe_patcher.py firmware --auto` (second reboot).
+7. Verify with a final read-only audit.
 
 Passwords come from `MIKROTIK_PASSWORD` or an interactive prompt. They are not
 stored. Use a read-only account for step 2.

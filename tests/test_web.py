@@ -88,6 +88,8 @@ class TestWebUI(unittest.TestCase):
         self.assertIn("filteredCpes", body)
         self.assertIn("Unlock patching", body)
         self.assertIn("awaiting verify", body)
+        self.assertIn("Upgrade firmware", body)
+        self.assertIn("RouterBOARD", body)
 
     def test_2_api_requires_token(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -136,6 +138,34 @@ class TestWebUI(unittest.TestCase):
         self.assertEqual(st["cpes"][0]["status"], "sent")
         self.assertEqual(st["cpes"][0]["target_version"], core.DEFAULT_V7)
         install.assert_called_once_with(conn)
+        self.assertTrue(conn.closed)
+        web_ui.CPES.clear()
+        web_ui.CREDS = None
+
+    def test_8_firmware_upgrade_flow(self):
+        web_ui.CPES.append({
+            "ip": "192.0.2.60", "ports": [22], "identity": "cpe-fw",
+            "version_num": "7.25.3", "major": 7, "channel": "stable",
+            "baseline": core.DEFAULT_V7, "status": "completed", "notes": "",
+            "fw_present": True, "fw_current": "7.24.7",
+            "fw_upgrade": "7.25.3", "fw_status": "upgrade",
+        })
+        web_ui.CREDS = {"user": "u", "password": "p"}
+        conn = FakeConn()
+        fw = {"fw_present": True, "fw_current": "7.24.7",
+              "fw_upgrade": "7.25.3", "fw_status": "upgrade"}
+        with patch.object(core, "open_transport", return_value=(conn, "ssh")), \
+             patch.object(core, "fetch_routerboard", return_value=fw), \
+             patch.object(core, "run_routerboard_upgrade") as upgrade, \
+             patch.object(core, "run_reboot") as reboot:
+            status, body = self.request("/api/firmware", "POST", {
+                "ips": ["192.0.2.60"], "wait": False,
+            })
+            self.assertEqual(status, 200, body)
+            st = self.wait_idle()
+        self.assertEqual(st["cpes"][0]["fw_status"], "sent")
+        upgrade.assert_called_once_with(conn)
+        reboot.assert_called_once_with(conn)
         self.assertTrue(conn.closed)
         web_ui.CPES.clear()
         web_ui.CREDS = None

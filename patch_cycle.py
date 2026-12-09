@@ -19,7 +19,7 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -131,7 +131,7 @@ def print_summary(entries: List[Dict[str, Any]]) -> None:
 
 
 def patch_one(dev: Dict[str, Any], cfg: Dict, creds: Dict[str, str],
-              dry_run: bool) -> None:
+              dry_run: bool, plan: Optional[Dict] = None) -> None:
     """Connect, check/pin, install. Never raises; updates dev['status']/notes."""
     ip = dev["ip"]
     if dry_run:
@@ -162,6 +162,17 @@ def patch_one(dev: Dict[str, Any], cfg: Dict, creds: Dict[str, str],
             print(f"  ❌ {res['error']}")
             return
         if not res.get("install_needed"):
+            if cfg["update"].get("routerboard", True):
+                try:
+                    if core.upgrade_firmware_if_needed(conn, dev, cfg):
+                        dev["status"] = "rebooting"
+                        core.save_state(plan, str(STATE_DIR / "plan.json"))
+                        print("  ✓ RouterBOARD firmware upgrade sent (rebooting)")
+                        return
+                except Exception as exc:
+                    dev["notes"] = "; ".join(x for x in [
+                        dev.get("notes", ""),
+                        f"RouterBOARD check failed: {exc}"] if x)
             dev["status"] = "completed"
             dev["notes"] = "; ".join(x for x in (dev["notes"], "nothing to install") if x)
             print("  ✓ already up to date")
@@ -251,14 +262,14 @@ def approve_and_patch(plan: Dict, cfg: Dict, creds: Dict[str, str],
             rest = [e for e in entries if e["status"] == "pending"]
             for sub in rest:
                 print(f"\n  → {sub.get('identity', sub['ip'])}")
-                patch_one(sub, cfg, creds, dry_run)
+                patch_one(sub, cfg, creds, dry_run, plan)
                 core.save_state(plan, str(plan_path))
             break
         if answer not in ("1", "y"):
             print("  unknown input, skipping")
             continue
 
-        patch_one(dev, cfg, creds, dry_run)
+        patch_one(dev, cfg, creds, dry_run, plan)
         core.save_state(plan, str(plan_path))
 
     if not dry_run:
@@ -286,6 +297,10 @@ def final_report(plan: Dict, dry_run: bool) -> None:
         print("\nDry run only - nothing was changed.")
     else:
         print("\nNext step: re-run this tool in ~10 minutes to verify versions.")
+        if any(e.get("fw_present") for e in entries):
+            print("RouterBOARD: after the reboot, run the tool again (or "
+                  "`cpe_patcher.py firmware --auto`) to flash the matching "
+                  "board firmware; it needs a second reboot.")
         print("Devices already at baseline show as 'completed'.")
 
 
