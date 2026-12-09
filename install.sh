@@ -157,12 +157,40 @@ else
 fi
 
 # --- python env -------------------------------------------------------------
+VENV="$INSTALL_DIR/.venv"
+
+install_venv_support() {
+    if command -v apt-get >/dev/null 2>&1; then
+        install_pkgs python3-venv
+    elif command -v dnf >/dev/null 2>&1; then
+        install_pkgs python3-pip
+    elif command -v yum >/dev/null 2>&1; then
+        install_pkgs python3-pip
+    else
+        die "pip is missing in the virtualenv; install python3-venv/python3-pip"
+    fi
+}
+
+ensure_venv() {
+    # A previous failed install can leave a venv without pip.  Recreate it
+    # rather than failing with "No module named pip".
+    if [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+        return 0
+    fi
+    rm -rf "$VENV"
+    if ! python3 -m venv "$VENV" >/dev/null 2>&1         || ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+        log "pip is missing from the virtualenv; installing venv support"
+        install_venv_support
+        rm -rf "$VENV"
+        python3 -m venv "$VENV" || die "could not create a virtualenv"
+    fi
+    "$VENV/bin/python" -m pip --version >/dev/null 2>&1         || die "pip is still unavailable in $VENV; install python3-venv/python3-pip"
+}
+
 log "Installing Python dependencies"
-if [ ! -x "$INSTALL_DIR/.venv/bin/python" ]; then
-    python3 -m venv "$INSTALL_DIR/.venv"
-fi
-"$INSTALL_DIR/.venv/bin/python" -m pip install --upgrade pip >/dev/null
-"$INSTALL_DIR/.venv/bin/pip" install -r "$INSTALL_DIR/requirements.txt"
+ensure_venv
+"$VENV/bin/python" -m pip install --upgrade pip >/dev/null
+"$VENV/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt"
 
 # --- config / writable dirs -------------------------------------------------
 if [ ! -f "$INSTALL_DIR/config.yaml" ]; then
