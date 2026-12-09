@@ -51,6 +51,7 @@ CPE_FIELDS = (
     "board", "baseline", "major", "status", "security_status",
     "security_note", "notes", "target_version",
     "fw_present", "fw_current", "fw_upgrade", "fw_status",
+    "serial", "previous_ip", "ip_changed", "previous_status",
 )
 
 
@@ -146,6 +147,8 @@ def run_audit(subnet: str, user: str, password: str) -> None:
         changed = core.refresh_baselines(CFG)
         if changed:
             log("Baselines refreshed: " + ", ".join(changed))
+        with LOCK:
+            previous = [dict(e) for e in CPES]
         backup_plan()
         log(f"Scanning {subnet} ...")
         set_job(message="Scanning network...", done=0, total=0)
@@ -169,11 +172,14 @@ def run_audit(subnet: str, user: str, password: str) -> None:
             entry = core.plan_one(host, CREDS, CFG, ts)
             entries.append(entry)
             label = entry.get("identity") or host["ip"]
-            log(f"{label} ({host['ip']}): {entry.get('version_num') or '?'} "
-                f"[{entry.get('status')}]")
+            moved = (f" (was {entry['previous_ip']})"
+                     if entry.get("ip_changed") else "")
+            log(f"{label} ({host['ip']}{moved}): "
+                f"{entry.get('version_num') or '?'} [{entry.get('status')}]")
             set_job(done=i, total=len(hosts),
                     message=f"Reading versions {i}/{len(hosts)}...")
 
+        entries = core.merge_plan_entries(previous, entries)
         with LOCK:
             CPES.clear()
             CPES.extend(entries)
@@ -306,7 +312,8 @@ def run_firmware(ips: List[str], wait: bool) -> None:
     error = None
     wanted = set(ips)
     targets = [e for e in CPES
-               if e["ip"] in wanted and e.get("fw_status") == "upgrade"]
+               if e["ip"] in wanted and e.get("fw_status") == "upgrade"
+               and e.get("status") != "missing"]
     try:
         if not targets:
             raise RuntimeError("no devices with a RouterBOARD upgrade available")
@@ -473,7 +480,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "ips must be a list"}, 400)
                 return
             eligible = {e["ip"] for e in CPES
-                        if e.get("fw_status") == "upgrade"}
+                        if e.get("fw_status") == "upgrade"
+                        and e.get("status") != "missing"}
             selected = [str(ip) for ip in ips if str(ip) in eligible]
             if not selected:
                 self.send_json({"error": "no RouterBOARD firmware upgrades "
@@ -769,6 +777,7 @@ INDEX_HTML = r"""<!doctype html>
   .pill.completed { background:#e7f6ec; color:#067647; }
   .pill.skipped { background:#f2f4f7; color:#475467; }
   .pill.failed { background:#fee4e2; color:#b42318; }
+  .pill.missing { background:#f2f4f7; color:#667085; border:1px dashed #cfd6e4; }
   .pill.rebooting, .pill.rebooted, .pill.patching, .pill.sent {
     background:#e8f0ff; color:#1d4ed8; }
   .sec { display:inline-flex; align-items:center; gap:5px; font-size:12px;
@@ -916,7 +925,8 @@ let searchText = "";
 const FILTER_LABELS = {
   all: "all devices", pending: "need update", vulnerable: "vulnerable",
   completed: "at baseline", skipped: "skipped",
-  failed: "failed", verify: "awaiting verify", firmware: "RouterBOARD firmware"
+  failed: "failed", missing: "missing", verify: "awaiting verify",
+  firmware: "RouterBOARD firmware"
 };
 let pollTimer = null;
 let toastTimer = null;
@@ -957,7 +967,7 @@ async function api(path, options = {}) {
 
 function statusPill(status) {
   const allowed = ["pending","completed","skipped","failed","rebooting",
-                   "rebooted","patching","sent"];
+                   "rebooted","patching","sent","missing"];
   const cls = allowed.includes(status) ? status : "skipped";
   return `<span class="pill ${cls}">${esc(status || "?")}</span>`;
 }
@@ -970,7 +980,8 @@ function chip(label, value, cls = "", filter = "all") {
 
 function matchesSearch(cpe) {
   if (!searchText) return true;
-  const hay = [cpe.identity, cpe.ip, cpe.board, cpe.version_num,
+  const hay = [cpe.identity, cpe.ip, cpe.previous_ip, cpe.serial,
+               (cpe.macs || []).join(" "), cpe.board, cpe.version_num,
                cpe.version, cpe.channel, cpe.fw_current, cpe.fw_upgrade]
     .join(" ").toLowerCase();
   return hay.includes(searchText);
@@ -986,7 +997,9 @@ function filteredCpes(cpes) {
     case "failed": return cpes.filter((c) => c.status === "failed");
     case "verify": return cpes.filter((c) =>
       ["sent", "rebooting", "rebooted"].includes(c.status));
-    case "firmware": return cpes.filter((c) => c.fw_status === "upgrade");
+    case "firmware": return cpes.filter((c) =>
+      c.fw_status === "upgrade" && c.status !== "missing");
+    case "missing": return cpes.filter((c) => c.status === "missing");
     default: return cpes;
   }
 }
@@ -1002,7 +1015,8 @@ function setFilter(filter) {
 }
 
 function row(cpe) {
-  const canSelect = cpe.status === "pending" || cpe.fw_status === "upgrade";
+  const canSelect = cpe.status === "pending" ||
+    (cpe.fw_status === "upgrade" && cpe.status !== "missing");
   let fw = "—";
   if (cpe.fw_current) {
     fw = cpe.fw_current;
@@ -1021,7 +1035,8 @@ function row(cpe) {
     <td>${statusPill(cpe.status)}</td>
     <td><div class="host">${esc(cpe.identity || "-")}</div>
         <div class="sub">${esc(cpe.board || "")}</div></td>
-    <td class="mono">${esc(cpe.ip)}</td>
+    <td class="mono">${esc(cpe.ip)}${cpe.ip_changed && cpe.previous_ip
+        ? `<div class="sub">was ${esc(cpe.previous_ip)}</div>` : ""}</td>
     <td class="mono">${esc(cpe.version_num || cpe.version || "?")}</td>
     <td class="mono">${esc(cpe.baseline || "-")}</td>
     <td class="mono">${esc(fw)}${fwBit}</td>
@@ -1036,8 +1051,8 @@ function render() {
   const visiblePending = visible.filter((c) => c.status === "pending");
 
   for (const ip of Array.from(selected)) {
-    if (!cpes.some((c) => c.ip === ip &&
-        (c.status === "pending" || c.fw_status === "upgrade"))) selected.delete(ip);
+    if (!cpes.some((c) => c.ip === ip && (c.status === "pending" ||
+        (c.fw_status === "upgrade" && c.status !== "missing")))) selected.delete(ip);
   }
 
   const count = (fn) => cpes.filter(fn).length;
@@ -1050,12 +1065,16 @@ function render() {
          count((c) => c.security_status === "vulnerable") ? "hot" : "",
          "vulnerable"),
     chip("awaiting verify", awaiting, awaiting ? "warm" : "", "verify"),
-    chip("firmware", count((c) => c.fw_status === "upgrade"),
-         count((c) => c.fw_status === "upgrade") ? "warm" : "", "firmware"),
+    chip("firmware", count((c) =>
+         c.fw_status === "upgrade" && c.status !== "missing"),
+         count((c) => c.fw_status === "upgrade" && c.status !== "missing")
+           ? "warm" : "", "firmware"),
     chip("at baseline", count((c) => c.status === "completed"), "good", "completed"),
     chip("skipped", count((c) => c.status === "skipped"), "", "skipped"),
     chip("failed", count((c) => c.status === "failed"),
-         count((c) => c.status === "failed") ? "hot" : "", "failed")
+         count((c) => c.status === "failed") ? "hot" : "", "failed"),
+    chip("missing", count((c) => c.status === "missing"),
+         count((c) => c.status === "missing") ? "warm" : "", "missing")
   ].join("");
 
   const b = state.baselines || {};
@@ -1107,7 +1126,8 @@ function render() {
   const selectedPending = Array.from(selected).filter((ip) =>
     cpes.some((c) => c.ip === ip && c.status === "pending"));
   const selectedFw = Array.from(selected).filter((ip) =>
-    cpes.some((c) => c.ip === ip && c.fw_status === "upgrade"));
+    cpes.some((c) => c.ip === ip && c.fw_status === "upgrade" &&
+                       c.status !== "missing"));
   $("patch-btn").disabled = running || selectedPending.length === 0 || !state.has_creds;
   $("patch-btn").title = state.has_creds ? "" : "Unlock patching with credentials first";
   $("patch-btn").textContent = `Patch selected (${selectedPending.length})`;
@@ -1241,7 +1261,8 @@ $("patch-btn").addEventListener("click", async () => {
 
 $("fw-btn").addEventListener("click", async () => {
   const ips = Array.from(selected).filter((ip) =>
-    state.cpes.some((c) => c.ip === ip && c.fw_status === "upgrade"));
+    state.cpes.some((c) => c.ip === ip && c.fw_status === "upgrade" &&
+                            c.status !== "missing"));
   if (ips.length === 0) return;
   const ok = confirm(
     `Upgrade RouterBOARD firmware on ${ips.length} device(s)?\n\n` +

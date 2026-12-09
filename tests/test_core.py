@@ -275,6 +275,55 @@ class TestRouterboard(unittest.TestCase):
         self.assertEqual(cpe["fw_status"], "upgrade")
 
 
+class TestIdentityMerge(unittest.TestCase):
+    def test_device_key_prefers_serial_then_macs(self):
+        self.assertEqual(core.device_key({"serial": "SN1", "macs": ["aa"]}),
+                         "sn:sn1")
+        self.assertEqual(core.device_key({"macs": ["BB", "aa"]}),
+                         "mac:aa,bb")
+        self.assertIsNone(core.device_key({"identity": "only-a-name"}))
+
+    def test_ip_change_is_matched_and_verified(self):
+        previous = [{"ip": "10.0.0.1", "identity": "cpe-1", "serial": "SN1",
+                     "macs": ["aa:bb"], "status": "sent",
+                     "notes": "install sent"}]
+        current = [{"ip": "10.0.0.9", "identity": "cpe-1", "serial": "SN1",
+                    "macs": ["aa:bb"], "status": "completed",
+                    "notes": "already at/above baseline"}]
+        merged = core.merge_plan_entries(previous, current)
+        self.assertEqual(len(merged), 1)
+        row = merged[0]
+        self.assertEqual(row["ip"], "10.0.0.9")
+        self.assertEqual(row["previous_ip"], "10.0.0.1")
+        self.assertTrue(row["ip_changed"])
+        self.assertEqual(row["previous_status"], "sent")
+        self.assertIn("verified after reboot", row["notes"])
+        self.assertIn("IP changed", row["notes"])
+
+    def test_missing_inflight_device_is_kept(self):
+        previous = [{"ip": "10.0.0.1", "identity": "cpe-1", "serial": "SN1",
+                     "status": "sent", "fw_status": "upgrade", "notes": ""}]
+        merged = core.merge_plan_entries(previous, [])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["status"], "missing")
+        self.assertEqual(merged[0]["fw_status"], "unknown")
+        self.assertEqual(merged[0]["previous_ip"], "10.0.0.1")
+
+    def test_finished_device_that_vanished_is_dropped(self):
+        previous = [{"ip": "10.0.0.1", "identity": "old", "serial": "SN9",
+                     "status": "completed"}]
+        self.assertEqual(core.merge_plan_entries(previous, []), [])
+
+    def test_unique_identity_fallback(self):
+        previous = [{"ip": "10.0.0.1", "identity": "unique-cpe",
+                     "status": "sent", "notes": ""}]
+        current = [{"ip": "10.0.0.2", "identity": "unique-cpe",
+                    "status": "completed", "notes": ""}]
+        merged = core.merge_plan_entries(previous, current)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["previous_ip"], "10.0.0.1")
+
+
 class TestPlan(unittest.TestCase):
     def outputs(self, version):
         return {
@@ -284,6 +333,7 @@ class TestPlan(unittest.TestCase):
             "package update print": "channel: stable",
             "ethernet print detail": "",
             "routerboard print": ("routerboard: yes\n"
+                                  "serial-number: SN12345\n"
                                   "current-firmware: 7.24.7\n"
                                   "upgrade-firmware: 7.25.3\n"),
         }
@@ -301,6 +351,7 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(entry["major"], 7)
         self.assertEqual(entry["fw_status"], "upgrade")
         self.assertEqual(entry["fw_current"], "7.24.7")
+        self.assertEqual(entry["serial"], "SN12345")
 
     def test_plan_completed_at_baseline(self):
         host = {"ip": "192.0.2.10", "ports": [22], "mikrotik": True}

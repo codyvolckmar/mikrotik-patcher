@@ -463,6 +463,7 @@ def parse_routerboard(out: str) -> Dict[str, Any]:
     present_raw = (parse_kv(out, "routerboard") or "").strip().lower()
     current = (parse_kv(out, "current-firmware") or "").strip()
     upgrade = (parse_kv(out, "upgrade-firmware") or "").strip()
+    serial = (parse_kv(out, "serial-number") or "").strip()
     present = present_raw == "yes" or bool(current or upgrade)
     if present_raw == "no" or not present:
         status = "none"
@@ -473,7 +474,7 @@ def parse_routerboard(out: str) -> Dict[str, Any]:
     else:
         status = "current"
     return {"fw_present": present, "fw_current": current,
-            "fw_upgrade": upgrade, "fw_status": status}
+            "fw_upgrade": upgrade, "fw_status": status, "serial": serial}
 
 
 def fetch_routerboard(conn) -> Dict[str, Any]:
@@ -748,6 +749,92 @@ def resolve_baselines(cfg: Dict, args, interactive: bool = False) -> None:
     print(f"baselines -> v6: {cfg['baselines']['v6']}   "
           f"v7 stable: {cfg['baselines']['v7']}   "
           f"v7 long-term: {cfg['baselines']['v7_longterm']}")
+
+
+def device_key(entry: Dict[str, Any]) -> Optional[str]:
+    """Stable identity for a CPE across DHCP/IP changes."""
+    serial = (entry.get("serial") or "").strip().lower()
+    if serial:
+        return "sn:" + serial
+    macs = sorted({str(m).lower() for m in (entry.get("macs") or []) if m})
+    if macs:
+        return "mac:" + ",".join(macs)
+    return None
+
+
+def _join_note(existing: str, extra: str) -> str:
+    return "; ".join(x for x in (existing, extra) if x)
+
+
+def merge_plan_entries(previous: List[Dict[str, Any]],
+                       current: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Carry identity across scans so IP churn does not lose a reboot.
+
+    Matches on serial number first, then the full MAC set, then a unique
+    identity name.  Old entries that were mid-flight but did not appear in the
+    new scan are kept as ``missing`` instead of silently disappearing.
+    """
+    old_by_key: Dict[str, Dict[str, Any]] = {}
+    for old in previous:
+        key = device_key(old)
+        if key and key not in old_by_key:
+            old_by_key[key] = old
+    name_counts: Dict[str, int] = {}
+    for old in previous:
+        name = (old.get("identity") or "").strip().lower()
+        if name:
+            name_counts[name] = name_counts.get(name, 0) + 1
+    used: set = set()
+    merged: List[Dict[str, Any]] = []
+
+    for new in current:
+        old = old_by_key.get(device_key(new) or "")
+        if old is None:
+            name = (new.get("identity") or "").strip().lower()
+            if name and name_counts.get(name) == 1:
+                candidates = [p for p in previous
+                              if (p.get("identity") or "").strip().lower() == name
+                              and id(p) not in used]
+                if len(candidates) == 1:
+                    old = candidates[0]
+        if old is not None:
+            used.add(id(old))
+            if old.get("ip") and old["ip"] != new.get("ip"):
+                new["previous_ip"] = old["ip"]
+                new["ip_changed"] = True
+                new["notes"] = _join_note(
+                    new.get("notes", ""),
+                    f"IP changed from {old['ip']}; matched by "
+                    f"{'serial' if (new.get('serial') or old.get('serial')) else 'MAC/name'}")
+            new["previous_status"] = old.get("status")
+            if old.get("status") == "sent" and new.get("status") == "completed":
+                new["notes"] = _join_note(new.get("notes", ""),
+                                          "verified after reboot")
+            elif old.get("status") == "sent" and new.get("status") == "pending":
+                new["notes"] = _join_note(new.get("notes", ""),
+                                          "still below baseline after reboot")
+            elif old.get("status") == "failed" and new.get("status") == "completed":
+                new["notes"] = _join_note(new.get("notes", ""),
+                                          "previously failed; now at baseline")
+        merged.append(new)
+
+    # Keep only in-flight devices that vanished; ordinary completed entries
+    # are replaced by the fresh scan and would otherwise accumulate forever.
+    for old in previous:
+        if id(old) in used:
+            continue
+        if old.get("status") not in ("sent", "rebooting", "rebooted", "patching"):
+            continue
+        gone = dict(old)
+        gone["status"] = "missing"
+        gone["previous_ip"] = old.get("ip")
+        gone["fw_status"] = "unknown"
+        gone["notes"] = _join_note(
+            old.get("notes", ""),
+            "not seen in this scan - IP may have changed or the device is offline")
+        merged.append(gone)
+
+    return merged
 
 
 def plan_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict, ts: str) -> Dict[str, Any]:
@@ -1167,6 +1254,13 @@ def cmd_plan(args, cfg) -> None:
     state = load_state(str(inv_path))
     hosts = [h for h in state.get("hosts", []) if h.get("mikrotik")]
     print(f"planning {len(hosts)} device(s) ...")
+    out = Path(args.out or f"{cfg['state_dir']}/plan.json")
+    previous: List[Dict[str, Any]] = []
+    if out.exists():
+        try:
+            previous = load_state(str(out)).get("cpes", [])
+        except Exception:
+            previous = []
     ts = datetime.datetime.now().isoformat(timespec="seconds")
     cpes = []
     for h in hosts:
@@ -1174,13 +1268,15 @@ def cmd_plan(args, cfg) -> None:
         e = plan_one(h, creds, cfg, ts)
         cpes.append(e)
         print(f"{e.get('identity','?')}  {e.get('version_num','?')}  [{e.get('status')}]")
+    cpes = merge_plan_entries(previous, cpes)
     plan = {"baselines": cfg["baselines"], "created_at": ts, "cpes": cpes}
-    out = Path(args.out or f"{cfg['state_dir']}/plan.json")
     save_state(plan, str(out))
     done = sum(1 for c in cpes if c["status"] == "completed")
     pend = sum(1 for c in cpes if c["status"] == "pending")
     skip = sum(1 for c in cpes if c["status"] == "skipped")
-    print(f"plan saved: {out}  (done={done} pending={pend} skipped={skip})")
+    missing = sum(1 for c in cpes if c["status"] == "missing")
+    print(f"plan saved: {out}  (done={done} pending={pend} skipped={skip} "
+          f"missing={missing})")
 
 
 def audit_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict) -> Dict[str, Any]:
@@ -1213,6 +1309,7 @@ def audit_one(host: Dict[str, Any], creds: Dict[str, str], cfg: Dict) -> Dict[st
     row["channel"] = info.get("channel") or ""
     row["arch"] = info.get("arch") or ""
     row["board"] = info.get("board") or ""
+    row["serial"] = info.get("serial") or ""
     for key in ("fw_present", "fw_current", "fw_upgrade", "fw_status"):
         row[key] = info.get(key)
     sec, sec_note = security_status(row["version"], row["channel"], cfg)
@@ -1328,7 +1425,7 @@ def cmd_patch(args, cfg) -> None:
 
 STATUS_LABEL = {"pending": "pending", "patching": "patching", "rebooting": "rebooting",
                 "rebooted": "rebooted", "sent": "sent", "completed": "done",
-                "failed": "failed", "skipped": "skipped"}
+                "failed": "failed", "skipped": "skipped", "missing": "missing"}
 
 
 def cmd_report(args, cfg) -> None:

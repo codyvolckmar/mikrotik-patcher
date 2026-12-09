@@ -110,6 +110,25 @@ current, so re-running `patch` after the reboot has the same effect.
 Set `update.routerboard: false` to skip the firmware phase. Devices without a
 RouterBOARD (CHR/x86) report `none`.
 
+## IP changes and verification
+
+CPE addresses often change when a device reboots, so verification does **not**
+poll the old IP. `audit`/`plan` rescans the configured range and matches each
+device by:
+
+1. RouterBOARD serial number (preferred),
+2. the full set of interface MAC addresses,
+3. a unique device identity name.
+
+When a match is found at a new address, the plan records `previous_ip` and
+`ip_changed`; the web table shows “was <old IP>”, and the activity log notes the
+move. Searching by serial, MAC or the old IP also finds the device.
+
+In-flight devices (`sent`, `rebooting`, `rebooted`) that are not found in the
+new scan are kept as **missing** instead of disappearing, so you can decide
+whether they are offline or moved outside the scanned range. Completed devices
+that are no longer present are dropped from the fresh plan.
+
 ## Web UI
 
 If you prefer a browser:
