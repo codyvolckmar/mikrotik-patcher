@@ -738,7 +738,9 @@ INDEX_HTML = r"""<!doctype html>
   .chip.warm b { color:var(--warn); }
   .chip.good { background:#ecf8f1; border-color:#c9ecda; }
   .chip.good b { color:var(--ok); }
-  .toolbar { display:flex; gap:9px; flex-wrap:wrap; margin:16px 0 12px; }
+  .toolbar { display:flex; gap:9px; flex-wrap:wrap; margin:16px 0 12px;
+    align-items:center; }
+  .search-input { width:240px; padding:9px 12px; }
   .table-wrap { overflow:auto; border:1px solid var(--line);
     border-radius:11px; max-height:58vh; }
   table { width:100%; border-collapse:separate; border-spacing:0;
@@ -867,6 +869,8 @@ INDEX_HTML = r"""<!doctype html>
       <div class="chips" id="chips"></div>
     </div>
     <div class="toolbar">
+      <input id="search" class="search-input" type="search"
+             placeholder="Search device, IP or board…" aria-label="Search devices">
       <button id="select-pending" class="btn ghost" type="button">Select pending</button>
       <button id="refresh-btn" class="btn ghost" type="button">Refresh</button>
       <button id="skip-btn" class="btn ghost" type="button">Skip selected</button>
@@ -908,9 +912,10 @@ const $ = (id) => document.getElementById(id);
 let state = { cpes: [], job: {}, logs: [], baselines: {}, has_creds: false };
 let selected = new Set();
 let activeFilter = "all";
+let searchText = "";
 const FILTER_LABELS = {
   all: "all devices", pending: "need update", vulnerable: "vulnerable",
-  eol: "v6 legacy", completed: "at baseline", skipped: "skipped",
+  completed: "at baseline", skipped: "skipped",
   failed: "failed", verify: "awaiting verify", firmware: "RouterBOARD firmware"
 };
 let pollTimer = null;
@@ -963,11 +968,19 @@ function chip(label, value, cls = "", filter = "all") {
     data-filter="${filter}"><b>${value}</b>${label}</button>`;
 }
 
+function matchesSearch(cpe) {
+  if (!searchText) return true;
+  const hay = [cpe.identity, cpe.ip, cpe.board, cpe.version_num,
+               cpe.version, cpe.channel, cpe.fw_current, cpe.fw_upgrade]
+    .join(" ").toLowerCase();
+  return hay.includes(searchText);
+}
+
 function filteredCpes(cpes) {
+  cpes = cpes.filter(matchesSearch);
   switch (activeFilter) {
     case "pending": return cpes.filter((c) => c.status === "pending");
     case "vulnerable": return cpes.filter((c) => c.security_status === "vulnerable");
-    case "eol": return cpes.filter((c) => c.security_status === "eol");
     case "completed": return cpes.filter((c) => c.status === "completed");
     case "skipped": return cpes.filter((c) => c.status === "skipped");
     case "failed": return cpes.filter((c) => c.status === "failed");
@@ -1036,8 +1049,6 @@ function render() {
     chip("vulnerable", count((c) => c.security_status === "vulnerable"),
          count((c) => c.security_status === "vulnerable") ? "hot" : "",
          "vulnerable"),
-    chip("v6 legacy", count((c) => c.security_status === "eol"),
-         count((c) => c.security_status === "eol") ? "warm" : "", "eol"),
     chip("awaiting verify", awaiting, awaiting ? "warm" : "", "verify"),
     chip("firmware", count((c) => c.fw_status === "upgrade"),
          count((c) => c.fw_status === "upgrade") ? "warm" : "", "firmware"),
@@ -1052,11 +1063,14 @@ function render() {
     ? `Baselines: v7 stable ${b.v7} · v7 long-term ${b.v7_longterm} · v6 ${b.v6}`
     : "Baselines load from config.yaml.";
 
-  $("filter-note").textContent = cpes.length
-    ? (activeFilter === "all"
-        ? `Showing all ${cpes.length} device(s)`
-        : `Showing ${visible.length} of ${cpes.length} · ${FILTER_LABELS[activeFilter]}`)
-    : "";
+  let note = "";
+  if (cpes.length) {
+    note = activeFilter === "all"
+      ? `Showing all ${cpes.length} device(s)`
+      : `Showing ${visible.length} of ${cpes.length} · ${FILTER_LABELS[activeFilter]}`;
+    if (searchText) note += ` · matching “${searchText}”`;
+  }
+  $("filter-note").textContent = note;
   $("rows").innerHTML = visible.length
     ? visible.map(row).join("")
     : `<tr><td colspan="7" class="empty">${cpes.length
@@ -1141,6 +1155,11 @@ async function poll() {
     pollTimer = setTimeout(poll, 1000);
   }
 }
+
+$("search").addEventListener("input", (ev) => {
+  searchText = ev.target.value.trim().toLowerCase();
+  render();
+});
 
 $("rows").addEventListener("change", (ev) => {
   const box = ev.target;

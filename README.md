@@ -124,9 +124,10 @@ or the interface address with `--iface`):
 
 1. Enter the network, username and password, then **Scan & audit**.
 2. Review status and current/baseline version.
-3. Click a summary chip — **need update**, **vulnerable**, **v6 legacy**,
-   **awaiting verify**, **firmware**, **at baseline**, **skipped** or
-   **failed** — to filter the table. Click the active chip again (or **total**)
+3. Use the search box to match a device name, IP, board or version. Click a
+   summary chip — **need update**, **vulnerable**, **awaiting verify**,
+   **firmware**, **at baseline**, **skipped** or **failed** — to combine a
+   status filter with the search. Click the active chip again (or **total**)
    to show everything.
 4. Tick devices (or **Select pending**) and press **Patch selected**.
 5. After the RouterOS reboot, use the **firmware** chip, tick those devices and
@@ -153,8 +154,8 @@ requires `--allow-remote`. Credentials live in server memory only;
 
 ## Recommended sequence for a maintenance window
 
-1. **Audit** with a read-only RouterOS account. Review the **need update** and
-   **v6 legacy** filters and the list of unreachable/Winbox-only devices.
+1. **Audit** with a read-only RouterOS account. Review the **need update**
+   filter and the list of unreachable/Winbox-only devices.
 2. **Dry run** the wizard (`--dry-run`) to see each current → target pair.
 3. **Pilot** one low-risk CPE with `test_patch.py --install`.
 4. **Patch** the fleet with the wizard (or `--yes` only if you really mean it).

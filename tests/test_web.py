@@ -90,6 +90,8 @@ class TestWebUI(unittest.TestCase):
         self.assertIn("awaiting verify", body)
         self.assertIn("Upgrade firmware", body)
         self.assertIn("RouterBOARD", body)
+        self.assertIn("Search device", body)
+        self.assertNotIn('data-filter="eol"', body)
 
     def test_2_api_requires_token(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
